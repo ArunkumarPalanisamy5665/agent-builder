@@ -1,0 +1,28 @@
+{
+  "name": "free-code-agent",
+  "version": "0.1.0",
+  "description": "Lightweight CLI + MCP AI coding agent routing strictly across free-tier cloud LLM providers (OpenRouter, Google AI Studio, Groq) with dynamic model discovery, benchmarks, fallback, and rollback-safe editing.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "fca": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc && mkdir -p dist/ui/public && cp src/ui/public/index.html dist/ui/public/index.html",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

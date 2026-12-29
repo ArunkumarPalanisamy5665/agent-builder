@@ -1,0 +1,182 @@
+{
+  "schemaVersion": 1,
+  "discoveryCacheTtlMs": 21600000,
+  "strictFreeOnly": true,
+  "requestTimeoutMs": 60000,
+  "maxRetriesPerModel": 1,
+  "defaultCooldownMs": 60000,
+  "quotaExhaustedCooldownMs": 3600000,
+  "maxAgentSteps": 30,
+  "providers": [
+    {
+      "id": "openrouter",
+      "adapter": "openrouter",
+      "name": "OpenRouter (Free Tier)",
+      "enabled": true,
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "modelsUrl": "https://openrouter.ai/api/v1/models",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "keychainService": "free-code-agent.openrouter",
+      "strictFreeOnly": true,
+      "requiresCreditsForHigherQuota": false,
+      "signupUrl": "https://openrouter.ai/keys",
+      "freeTierNotes": "Permanent :free rotating catalog. ~20 RPM; ~50 req/day on new accounts without lifetime credits. Always filtered by pricing.prompt == 0 and pricing.completion == 0.",
+      "defaultHeaders": {
+        "HTTP-Referer": "https://github.com/local/free-code-agent",
+        "X-Title": "free-code-agent"
+      },
+      "preferredFamilies": [
+        "flint",
+        "glm",
+        "particle",
+        "nemotron",
+        "qwen",
+        "deepseek",
+        "gemma",
+        "llama",
+        "mistral",
+        "devstral",
+        "openrouter/free"
+      ],
+      "blockedModelPatterns": [
+        "audio",
+        "tts",
+        "whisper",
+        "embed",
+        "rerank",
+        "moderation",
+        "guard",
+        "image-gen",
+        "diffusion",
+        "flux",
+        "nemotron-3.5-lightning",
+        "scaledown/toolcall",
+        "nemotron-3-ultra-550b"
+      ]
+    },
+    {
+      "id": "google",
+      "adapter": "google",
+      "name": "Google AI Studio (Gemini Free Tier)",
+      "enabled": true,
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/models",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "keychainService": "free-code-agent.google",
+      "strictFreeOnly": true,
+      "signupUrl": "https://aistudio.google.com/apikey",
+      "freeTierNotes": "Developer free tier (no card required). Flash/Flash-Lite models only for strict free usage; pro/ultra/paid-only models excluded by filter. Prompts may be used by Google to improve products.",
+      "preferredFamilies": [
+        "gemini-2.5-flash",
+        "gemini-3-flash",
+        "gemini-2.0-flash",
+        "gemini-flash",
+        "gemma"
+      ],
+      "allowedFreePatterns": [
+        "flash",
+        "gemma"
+      ],
+      "blockedModelPatterns": [
+        "embed",
+        "imagen",
+        "veo",
+        "aqa",
+        "tts",
+        "audio",
+        "live",
+        "lyria",
+        "robotics",
+        "ultra",
+        "pro-preview-paid"
+      ]
+    },
+    {
+      "id": "groq",
+      "adapter": "groq",
+      "name": "Groq (LPU Free Tier)",
+      "enabled": true,
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "modelsUrl": "https://api.groq.com/openai/v1/models",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "keychainService": "free-code-agent.groq",
+      "strictFreeOnly": true,
+      "signupUrl": "https://console.groq.com/keys",
+      "freeTierNotes": "Ultra-fast free tier (no card required). Strict RPM/RPD/TPM limits per model bucket; handle 429 Retry-After automatically.",
+      "preferredFamilies": [
+        "qwen",
+        "gpt-oss",
+        "glm",
+        "flint",
+        "particle",
+        "nemotron",
+        "deepseek",
+        "llama"
+      ],
+      "blockedModelPatterns": [
+        "whisper",
+        "playai",
+        "tts",
+        "guard",
+        "orpheus",
+        "prompt-guard",
+        "safeguard",
+        "embed"
+      ]
+    },
+    {
+      "id": "ollama",
+      "adapter": "openai-compat",
+      "name": "Ollama (Local Offline — Lifetime Free)",
+      "enabled": true,
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "modelsUrl": "http://127.0.0.1:11434/v1/models",
+      "apiKeyEnv": "NONE",
+      "strictFreeOnly": true,
+      "freeTierNotes": "100% local & offline on your Mac (Apple M2, 8 GB RAM). Zero rate limits, zero API cost. Used as automatic fallback when cloud quotas are exhausted, or selectable directly in the Model dropdown.",
+      "preferredFamilies": ["qwen3-vl", "qwen2.5vl"],
+      "staticFreeModels": [
+        {
+          "id": "qwen3-vl:4b",
+          "contextLength": 32768,
+          "supportsTools": true,
+          "supportsVision": true,
+          "supportsReasoning": true
+        },
+        {
+          "id": "qwen2.5vl:3b",
+          "contextLength": 32768,
+          "supportsTools": false,
+          "supportsVision": true,
+          "supportsReasoning": false
+        }
+      ]
+    }
+  ],
+  "routing": {
+    "FAST": {
+      "providerPriority": ["groq", "openrouter", "google", "ollama"],
+      "minContextTokens": 16000,
+      "requireTools": false,
+      "weights": { "speed": 0.45, "coding": 0.25, "context": 0.1, "benchmark": 0.2 }
+    },
+    "CODE": {
+      "providerPriority": ["openrouter", "groq", "google", "ollama"],
+      "minContextTokens": 32000,
+      "requireTools": true,
+      "weights": { "speed": 0.1, "coding": 0.45, "context": 0.15, "benchmark": 0.3 }
+    },
+    "REASONING": {
+      "providerPriority": ["openrouter", "groq", "google", "ollama"],
+      "minContextTokens": 32000,
+      "requireTools": true,
+      "weights": { "speed": 0.05, "coding": 0.35, "context": 0.2, "benchmark": 0.4 }
+    },
+    "LARGE_CONTEXT": {
+      "providerPriority": ["google", "openrouter", "groq", "ollama"],
+      "minContextTokens": 128000,
+      "requireTools": false,
+      "weights": { "speed": 0.05, "coding": 0.2, "context": 0.55, "benchmark": 0.2 }
+    }
+  }
+}
