@@ -566,6 +566,14 @@ async fn api_orchestrate(
         };
 
         match decision {
+            crate::orchestrator::PlanDecision::QuotaExhausted { reason } => {
+                let _ = state_clone.events.send(ServerEvent::Error {
+                    message: format!(
+                        "Daily free quota exhausted during planning — stopped without fallback retry: {}",
+                        reason
+                    ),
+                });
+            }
             crate::orchestrator::PlanDecision::FallbackToSingle { reason } => {
                 let _ = state_clone.events.send(ServerEvent::TokenDelta {
                     text: format!("Falling back to single agent: {}\n", reason),

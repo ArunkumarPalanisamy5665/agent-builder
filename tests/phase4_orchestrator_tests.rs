@@ -247,14 +247,14 @@ fn mock_planner_falls_back_on_invalid_or_small_tasks_and_plans_big_tasks() {
         PlanDecision::FallbackToSingle { reason } => {
             assert!(reason.contains("Invalid planner output"));
         }
-        PlanDecision::Ready(_) => panic!("Expected fallback for invalid planner JSON"),
+        other => panic!("Expected fallback for invalid planner JSON, got {:?}", std::mem::discriminant(&other)),
     }
 
     match mock_plan_for_task("fix small typo in readme") {
         PlanDecision::FallbackToSingle { reason } => {
             assert!(reason.contains("small task") || reason.contains("<= 1"));
         }
-        PlanDecision::Ready(_) => panic!("Expected fallback for small single-file task"),
+        other => panic!("Expected fallback for small single-file task, got {:?}", std::mem::discriminant(&other)),
     }
 
     match mock_plan_for_task("add auth and billing screens") {
@@ -266,6 +266,9 @@ fn mock_planner_falls_back_on_invalid_or_small_tasks_and_plans_big_tasks() {
         }
         PlanDecision::FallbackToSingle { reason } => {
             panic!("Expected Ready plan, got fallback: {}", reason);
+        }
+        PlanDecision::QuotaExhausted { reason } => {
+            panic!("Unexpected QuotaExhausted: {}", reason);
         }
     }
 }
@@ -279,4 +282,91 @@ fn classify_planner_output_rejects_cycles_and_traversal() {
 
     let cycle = r#"{"summary":"cycle","subtasks":[{"id":"t1","title":"A","depends_on":["t2"],"target_files":["a.txt"]},{"id":"t2","title":"B","depends_on":["t1"],"target_files":["b.txt"]}]}"#;
     assert!(matches!(classify_planner_output(cycle), PlanDecision::FallbackToSingle { .. }));
+}
+
+#[tokio::test]
+async fn planner_stops_without_fallback_on_daily_quota_error() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use master_agent::config::{AppConfig, PricingVerificationConfig, ProviderConfig, RouteRule, VerificationMode};
+    use master_agent::orchestrator::{plan_with_model, PlanDecision};
+    use master_agent::providers::router::ModelRouter;
+    use master_agent::providers::types::{DiscoveredModel, FreeStatus};
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": { "message": "Rate limit exceeded: free-models-per-day." } })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut routing = HashMap::new();
+    routing.insert(
+        "REASONING".into(),
+        RouteRule {
+            provider_priority: vec!["qtest".into()],
+            min_context_tokens: 1000,
+            require_tools: false,
+        },
+    );
+    let cfg = AppConfig {
+        schema_version: 1,
+        discovery_cache_ttl_seconds: 60,
+        strict_free_only: true,
+        request_timeout_seconds: 10,
+        max_retries_per_model: 0,
+        default_cooldown_seconds: 10,
+        quota_exhausted_cooldown_seconds: 60,
+        max_agent_steps: 3,
+        max_task_tokens: 5000,
+        compaction_threshold_tokens: 0,
+        max_tool_output_chars: 2000,
+        compaction_trigger_ratio: 0.75,
+        keep_recent_messages: 2,
+        providers: vec![ProviderConfig {
+            id: "qtest".into(),
+            name: "Quota Test".into(),
+            enabled: true,
+            optional: false,
+            base_url: format!("http://127.0.0.1:{}/v1", port),
+            models_url: format!("http://127.0.0.1:{}/v1/models", port),
+            api_key_env: "NONE".into(),
+            keychain_service: "test.qtest".into(),
+            pricing_verification: PricingVerificationConfig {
+                mode: VerificationMode::LocalFree,
+                verified_free_models: vec![],
+                notes: String::new(),
+            },
+            default_headers: HashMap::new(),
+            preferred_families: vec![],
+            blocked_model_patterns: vec![],
+        }],
+        routing,
+    };
+    let models = vec![DiscoveredModel {
+        provider_id: "qtest".into(),
+        model_id: "m1".into(),
+        context_length: 32_000,
+        supports_tools: true,
+        free_status: FreeStatus::LocalFree,
+        verification_note: "test".into(),
+    }];
+    let mut router = ModelRouter::new(cfg, models).unwrap();
+    let decision = plan_with_model(&mut router, "big task", "", None).await;
+    assert!(
+        matches!(decision, PlanDecision::QuotaExhausted { .. }),
+        "Expected QuotaExhausted, not FallbackToSingle"
+    );
 }

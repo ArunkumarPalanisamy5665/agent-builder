@@ -1,10 +1,12 @@
 use crate::orchestrator::plan::{parse_and_validate_plan, ExecutionPlan, SubTask};
-use crate::providers::router::ModelRouter;
+use crate::providers::router::{is_daily_quota_error, ModelRouter};
 use crate::providers::types::{ChatMessage, RouteCategory};
 
 pub enum PlanDecision {
     Ready(ExecutionPlan),
     FallbackToSingle { reason: String },
+    /// Daily quota is exhausted — caller must stop immediately without retrying via single agent.
+    QuotaExhausted { reason: String },
 }
 
 /// Builds a strict JSON planning prompt instructing the LLM to split a task into disjoint subtasks.
@@ -49,9 +51,16 @@ pub async fn plan_with_model(
         .await
     {
         Ok(resp) => classify_planner_output(&resp.content),
-        Err(e) => PlanDecision::FallbackToSingle {
-            reason: format!("Planner model call failed ({}); falling back to single agent", e),
-        },
+        Err(e) => {
+            let msg = e.to_string();
+            if is_daily_quota_error(&msg) || msg.contains("daily-quota-exhausted") {
+                PlanDecision::QuotaExhausted { reason: msg }
+            } else {
+                PlanDecision::FallbackToSingle {
+                    reason: format!("Planner model call failed ({}); falling back to single agent", msg),
+                }
+            }
+        }
     }
 }
 

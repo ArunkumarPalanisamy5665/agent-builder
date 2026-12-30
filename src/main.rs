@@ -115,6 +115,12 @@ async fn main() -> Result<()> {
                     .await
                 };
                 match decision {
+                    master_agent::orchestrator::PlanDecision::QuotaExhausted { reason } => {
+                        anyhow::bail!(
+                            "Daily free quota exhausted during planning — stopping without fallback retry: {}",
+                            reason
+                        );
+                    }
                     master_agent::orchestrator::PlanDecision::FallbackToSingle { reason } => {
                         println!("Falling back to single agent: {}", reason);
                         let sym_idx = open_and_sync_index(&root).ok();
