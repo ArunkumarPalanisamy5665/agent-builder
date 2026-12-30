@@ -8,6 +8,7 @@
   "quotaExhaustedCooldownSeconds": 3600,
   "maxAgentSteps": 25,
   "maxTaskTokens": 24000,
+  "compactionThresholdTokens": 16000,
   "maxToolOutputChars": 8000,
   "compactionTriggerRatio": 0.75,
   "keepRecentMessages": 6,

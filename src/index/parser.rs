@@ -187,18 +187,55 @@ fn walk_node(node: Node<'_>, src: &[u8], lang: SupportedLang, out: &mut Vec<Extr
                 }
             }
             "function_signature" | "function_declaration" => {
-                if let Some(name) = find_identifier(node, src, &["identifier"]) {
-                    push_sym(out, node, src, lang, "function", name);
+                // Skip nested signatures inside method_signature / method_declaration to prevent duplicates.
+                let inside_method = node
+                    .parent()
+                    .map(|p| matches!(p.kind(), "method_signature" | "method_declaration"))
+                    .unwrap_or(false);
+                if !inside_method {
+                    if let Some(name) = find_identifier(node, src, &["identifier"]) {
+                        let end_line = dart_body_end_line(node);
+                        out.push(ExtractedSymbol {
+                            name,
+                            kind: "function".to_string(),
+                            language: lang.as_str().to_string(),
+                            start_line: node.start_position().row + 1,
+                            end_line,
+                            signature: first_line_signature(node, src),
+                        });
+                    }
                 }
             }
             "method_signature" | "method_declaration" => {
                 if let Some(name) = find_method_name_dart(node, src) {
-                    push_sym(out, node, src, lang, "method", name);
+                    let end_line = dart_body_end_line(node);
+                    out.push(ExtractedSymbol {
+                        name,
+                        kind: "method".to_string(),
+                        language: lang.as_str().to_string(),
+                        start_line: node.start_position().row + 1,
+                        end_line,
+                        signature: first_line_signature(node, src),
+                    });
                 }
             }
             "getter_signature" | "setter_signature" => {
-                if let Some(name) = find_identifier(node, src, &["identifier"]) {
-                    push_sym(out, node, src, lang, "method", name);
+                let inside_method = node
+                    .parent()
+                    .map(|p| matches!(p.kind(), "method_signature" | "method_declaration"))
+                    .unwrap_or(false);
+                if !inside_method {
+                    if let Some(name) = find_identifier(node, src, &["identifier"]) {
+                        let end_line = dart_body_end_line(node);
+                        out.push(ExtractedSymbol {
+                            name,
+                            kind: "method".to_string(),
+                            language: lang.as_str().to_string(),
+                            start_line: node.start_position().row + 1,
+                            end_line,
+                            signature: first_line_signature(node, src),
+                        });
+                    }
                 }
             }
             _ => {}
@@ -298,4 +335,30 @@ fn find_method_name_dart(node: Node<'_>, src: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// In tree-sitter-dart, a `method_signature` or `function_signature` is immediately followed
+/// by a sibling `function_body` node. Include that body so `end_line` spans the full method.
+fn dart_body_end_line(node: Node<'_>) -> usize {
+    let mut end = node.end_position().row + 1;
+    let mut sib = node.next_named_sibling();
+    while let Some(s) = sib {
+        if s.kind() == "function_body" {
+            end = s.end_position().row + 1;
+            break;
+        }
+        if matches!(
+            s.kind(),
+            "method_signature"
+                | "function_signature"
+                | "declaration"
+                | "class_definition"
+                | "getter_signature"
+                | "setter_signature"
+        ) {
+            break;
+        }
+        sib = s.next_named_sibling();
+    }
+    end
 }

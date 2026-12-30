@@ -12,7 +12,8 @@ fn parses_dart_symbols() {
     let src = r#"
 class UserService {
   String formatName(String name) {
-    return name.trim();
+    final trimmed = name.trim();
+    return trimmed;
   }
 }
 
@@ -26,6 +27,16 @@ bool isValidEmail(String email) {
     assert!(names.contains(&"formatName"), "got {:?}", syms);
     assert!(names.contains(&"isValidEmail"), "got {:?}", syms);
     assert!(syms.iter().all(|s| s.language == "dart"));
+
+    // Verify no duplicate entries for Dart methods and full body end_line.
+    let format_hits: Vec<_> = syms.iter().filter(|s| s.name == "formatName").collect();
+    assert_eq!(format_hits.len(), 1, "expected 1 deduped formatName, got {:?}", format_hits);
+    assert_eq!(format_hits[0].kind, "method");
+    assert!(
+        format_hits[0].end_line > format_hits[0].start_line,
+        "expected full body line range, got {:?}",
+        format_hits[0]
+    );
 }
 
 #[test]
@@ -162,4 +173,21 @@ fn token_usage_accumulates_and_tracks_estimated_flag() {
     });
     assert_eq!(total.total_tokens, 180);
     assert!(total.estimated);
+}
+
+#[test]
+fn separate_compaction_threshold_triggers_independently_of_max_tokens() {
+    use master_agent::agent::context::compact_history_at_threshold;
+    let big = "line one\n".to_string() + &"b".repeat(4_000);
+    let mut messages = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("audit files"),
+        ChatMessage::tool_result("c1", "read_file", big.clone()),
+        ChatMessage::tool_result("c2", "read_file", big.clone()),
+        ChatMessage::tool_result("c3", "read_file", "recent small"),
+    ];
+    let compacted = compact_history_at_threshold(&mut messages, 400, 1);
+    assert!(compacted >= 1);
+    assert!(messages[2].content.as_deref().unwrap().starts_with("[compacted tool output"));
+    assert_eq!(messages[4].content.as_deref(), Some("recent small"));
 }

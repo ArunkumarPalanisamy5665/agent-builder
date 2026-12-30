@@ -156,9 +156,15 @@ async fn main() -> Result<()> {
             category,
             model,
             max_tokens,
+            compact_at,
             max_steps,
+            no_index,
         } => {
-            let sym_idx = open_and_sync_index(&root).ok();
+            let sym_idx = if no_index {
+                None
+            } else {
+                open_and_sync_index(&root).ok()
+            };
             let (models, _) = discover_models(&root, &cfg, false).await?;
             let mut router = ModelRouter::new(cfg.clone(), models)?;
             let agent_cfg = AgentConfig {
@@ -167,6 +173,7 @@ async fn main() -> Result<()> {
                 override_model: model,
                 max_steps: max_steps.unwrap_or(cfg.max_agent_steps),
                 max_task_tokens: max_tokens.unwrap_or(cfg.max_task_tokens),
+                compaction_threshold_tokens: compact_at.unwrap_or(cfg.compaction_threshold_tokens),
                 max_tool_output_chars: cfg.max_tool_output_chars,
                 compaction_trigger_ratio: cfg.compaction_trigger_ratio,
                 keep_recent_messages: cfg.keep_recent_messages,
@@ -179,9 +186,15 @@ async fn main() -> Result<()> {
             category,
             model,
             max_tokens,
+            compact_at,
             max_steps,
+            no_index,
         } => {
-            let sym_idx = open_and_sync_index(&root).ok();
+            let sym_idx = if no_index {
+                None
+            } else {
+                open_and_sync_index(&root).ok()
+            };
             let _watcher = sym_idx
                 .as_ref()
                 .and_then(|arc| start_watcher(&root, Arc::clone(arc)).ok());
@@ -193,6 +206,7 @@ async fn main() -> Result<()> {
                 override_model: model,
                 max_steps: max_steps.unwrap_or(cfg.max_agent_steps),
                 max_task_tokens: max_tokens.unwrap_or(cfg.max_task_tokens),
+                compaction_threshold_tokens: compact_at.unwrap_or(cfg.compaction_threshold_tokens),
                 max_tool_output_chars: cfg.max_tool_output_chars,
                 compaction_trigger_ratio: cfg.compaction_trigger_ratio,
                 keep_recent_messages: cfg.keep_recent_messages,

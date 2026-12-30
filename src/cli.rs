@@ -35,7 +35,12 @@ pub enum Commands {
         #[arg(long)]
         max_tokens: Option<usize>,
         #[arg(long)]
+        compact_at: Option<usize>,
+        #[arg(long)]
         max_steps: Option<usize>,
+        /// Disable persistent symbol index and hide find_symbols tool (for benchmarking)
+        #[arg(long)]
+        no_index: bool,
     },
     /// Run a single prompt end to end and exit
     Run {
@@ -49,7 +54,12 @@ pub enum Commands {
         #[arg(long)]
         max_tokens: Option<usize>,
         #[arg(long)]
+        compact_at: Option<usize>,
+        #[arg(long)]
         max_steps: Option<usize>,
+        /// Disable persistent symbol index and hide find_symbols tool (for benchmarking)
+        #[arg(long)]
+        no_index: bool,
     },
     /// Build/sync the persistent tree-sitter + SQLite symbol index (Dart, Kotlin, Rust, TS, JS, Python)
     Index {

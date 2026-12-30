@@ -43,25 +43,22 @@ pub fn trim_tool_output(output: &str, max_chars: usize) -> String {
 }
 
 /// Compacts older verbose tool-result messages once estimated history exceeds
-/// `max_budget_tokens * trigger_ratio`. Always preserves the system prompt (index 0),
-/// user messages, and the most recent `keep_recent` messages verbatim.
+/// `threshold_tokens`. Always preserves the system prompt (index 0), user messages,
+/// and the most recent `keep_recent` messages verbatim.
 /// Returns the number of messages compacted.
-pub fn compact_history(
+pub fn compact_history_at_threshold(
     messages: &mut [ChatMessage],
-    max_budget_tokens: usize,
-    trigger_ratio: f64,
+    threshold_tokens: usize,
     keep_recent: usize,
 ) -> usize {
-    if max_budget_tokens == 0 || messages.len() <= keep_recent + 1 {
+    if threshold_tokens == 0 || messages.len() <= keep_recent + 1 {
         return 0;
     }
-    let threshold = ((max_budget_tokens as f64) * trigger_ratio.clamp(0.3, 0.95)) as usize;
-    if estimate_messages_tokens(messages) <= threshold {
-        return 0;
-    }
-
     let cutoff = messages.len().saturating_sub(keep_recent);
     let mut current_tokens = estimate_messages_tokens(messages);
+    if current_tokens <= threshold_tokens {
+        return 0;
+    }
     let mut compacted = 0usize;
 
     for msg in messages.iter_mut().take(cutoff).skip(1) {
@@ -83,10 +80,24 @@ pub fn compact_history(
                 }
             }
         }
-        if current_tokens <= threshold {
+        if current_tokens <= threshold_tokens {
             break;
         }
     }
 
     compacted
+}
+
+/// Convenience wrapper deriving threshold from `max_budget_tokens * trigger_ratio`.
+pub fn compact_history(
+    messages: &mut [ChatMessage],
+    max_budget_tokens: usize,
+    trigger_ratio: f64,
+    keep_recent: usize,
+) -> usize {
+    if max_budget_tokens == 0 {
+        return 0;
+    }
+    let threshold = ((max_budget_tokens as f64) * trigger_ratio.clamp(0.2, 0.95)) as usize;
+    compact_history_at_threshold(messages, threshold, keep_recent)
 }

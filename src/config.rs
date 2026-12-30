@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub max_agent_steps: usize,
     #[serde(default = "default_max_task_tokens")]
     pub max_task_tokens: usize,
+    #[serde(default = "default_compaction_threshold_tokens")]
+    pub compaction_threshold_tokens: usize,
     #[serde(default = "default_max_tool_output_chars")]
     pub max_tool_output_chars: usize,
     #[serde(default = "default_compaction_trigger_ratio")]
@@ -29,6 +31,9 @@ pub struct AppConfig {
 
 fn default_max_task_tokens() -> usize {
     24_000
+}
+fn default_compaction_threshold_tokens() -> usize {
+    0
 }
 fn default_max_tool_output_chars() -> usize {
     8_000

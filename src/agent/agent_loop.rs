@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::agent::context::{compact_history, trim_tool_output};
+use crate::agent::context::{compact_history, compact_history_at_threshold, trim_tool_output};
 use crate::agent::prompt::system_prompt;
 use crate::index::SymbolIndex;
 use crate::providers::router::ModelRouter;
@@ -20,6 +20,8 @@ pub struct AgentConfig {
     pub override_model: Option<String>,
     pub max_steps: usize,
     pub max_task_tokens: usize,
+    /// Optional explicit compaction threshold independent of `max_task_tokens` (0 = use ratio).
+    pub compaction_threshold_tokens: usize,
     pub max_tool_output_chars: usize,
     pub compaction_trigger_ratio: f64,
     pub keep_recent_messages: usize,
@@ -38,7 +40,7 @@ impl AgentSession {
         cfg: AgentConfig,
         symbol_index: Option<Arc<Mutex<SymbolIndex>>>,
     ) -> Self {
-        let sys = system_prompt(project_root, cfg.mode);
+        let sys = system_prompt(project_root, cfg.mode, symbol_index.is_some());
         Self {
             project_root: project_root.to_path_buf(),
             cfg,
@@ -51,7 +53,7 @@ impl AgentSession {
         self.cfg.mode = mode;
         if let Some(first) = self.messages.first_mut() {
             if first.role == "system" {
-                first.content = Some(system_prompt(&self.project_root, mode));
+                first.content = Some(system_prompt(&self.project_root, mode, self.symbol_index.is_some()));
             }
         }
     }
@@ -65,16 +67,24 @@ impl AgentSession {
         let mut steps_used = 0usize;
 
         self.messages.push(ChatMessage::user(user_input));
-        let tools = tool_definitions();
+        let tools = tool_definitions(self.symbol_index.is_some());
 
         for step in 1..=self.cfg.max_steps {
             steps_used = step;
-            compacted_total += compact_history(
-                &mut self.messages,
-                self.cfg.max_task_tokens,
-                self.cfg.compaction_trigger_ratio,
-                self.cfg.keep_recent_messages,
-            );
+            compacted_total += if self.cfg.compaction_threshold_tokens > 0 {
+                compact_history_at_threshold(
+                    &mut self.messages,
+                    self.cfg.compaction_threshold_tokens,
+                    self.cfg.keep_recent_messages,
+                )
+            } else {
+                compact_history(
+                    &mut self.messages,
+                    self.cfg.max_task_tokens,
+                    self.cfg.compaction_trigger_ratio,
+                    self.cfg.keep_recent_messages,
+                )
+            };
 
             let mut printed_any = false;
             let resp = router
@@ -183,7 +193,7 @@ impl AgentSession {
                 };
                 let kind = args.get("kind").and_then(|v| v.as_str());
                 let language = args.get("language").and_then(|v| v.as_str());
-                let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+                let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 let Some(ref idx_arc) = self.symbol_index else {
                     return "error: symbol index is unavailable".into();
                 };
@@ -195,10 +205,7 @@ impl AgentSession {
                     Ok(hits) => hits
                         .into_iter()
                         .map(|h| {
-                            format!(
-                                "{}:{}-{} [{} {}] {}",
-                                h.file_path, h.start_line, h.end_line, h.language, h.kind, h.signature
-                            )
+                            format!("{}:{}-{} {} {}", h.file_path, h.start_line, h.end_line, h.kind, h.name)
                         })
                         .collect::<Vec<_>>()
                         .join("\n"),

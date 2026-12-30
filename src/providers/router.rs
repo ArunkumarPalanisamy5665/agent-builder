@@ -149,15 +149,32 @@ impl ModelRouter {
             };
 
             let attempts = self.cfg.max_retries_per_model + 1;
-            for attempt in 0..attempts {
+            let mut retries_429 = 0u32;
+            const MAX_429_RETRIES: u32 = 2;
+            let mut attempt = 0u32;
+            while attempt < attempts {
                 match self
                     .stream_once(&provider, &api_key, &model.model_id, messages, tools, &mut on_text_delta)
                     .await
                 {
                     Ok(resp) => return Ok(resp),
-                    Err((status_opt, msg)) => {
+                    Err((status_opt, msg, retry_after)) => {
                         let key = format!("{}:{}", provider.id, model.model_id);
                         if status_opt == Some(429) {
+                            if retries_429 < MAX_429_RETRIES {
+                                let wait_secs = retry_after.unwrap_or(5).clamp(1, 30);
+                                eprintln!(
+                                    "[router] 429 from {}:{} — retrying after {}s ({}/{})",
+                                    provider.id,
+                                    model.model_id,
+                                    wait_secs,
+                                    retries_429 + 1,
+                                    MAX_429_RETRIES
+                                );
+                                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                                retries_429 += 1;
+                                continue;
+                            }
                             let cd = Duration::from_secs(self.cfg.quota_exhausted_cooldown_seconds.min(600));
                             self.cooldowns.insert(key, Instant::now() + cd);
                             errors.push(format!("{}:{} -> 429 rate-limited ({})", provider.id, model.model_id, msg));
@@ -168,6 +185,7 @@ impl ModelRouter {
                             self.cooldowns.insert(key, Instant::now() + cd);
                             errors.push(format!("{}:{} -> {}", provider.id, model.model_id, msg));
                         }
+                        attempt += 1;
                     }
                 }
             }
@@ -184,7 +202,7 @@ impl ModelRouter {
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
         on_text_delta: &mut F,
-    ) -> std::result::Result<StreamResponse, (Option<u16>, String)>
+    ) -> std::result::Result<StreamResponse, (Option<u16>, String, Option<u64>)>
     where
         F: FnMut(&str),
     {
@@ -197,7 +215,7 @@ impl ModelRouter {
             "temperature": 0.2
         });
         if !tools.is_empty() {
-            payload["tools"] = serde_json::to_value(tools).map_err(|e| (None, e.to_string()))?;
+            payload["tools"] = serde_json::to_value(tools).map_err(|e| (None, e.to_string(), None))?;
             payload["tool_choice"] = json!("auto");
         }
 
@@ -214,11 +232,20 @@ impl ModelRouter {
             req = req.header(k, v);
         }
 
-        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
+        let resp = req.send().await.map_err(|e| (None, e.to_string(), None))?;
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err((Some(status), format!("HTTP {}: {}", status, text.chars().take(240).collect::<String>())));
+            return Err((
+                Some(status),
+                format!("HTTP {}: {}", status, text.chars().take(240).collect::<String>()),
+                retry_after,
+            ));
         }
 
         let mut stream = resp.bytes_stream();
@@ -228,7 +255,7 @@ impl ModelRouter {
         let mut api_usage: Option<TokenUsage> = None;
 
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| (None, e.to_string()))?;
+            let bytes = chunk.map_err(|e| (None, e.to_string(), None))?;
             let text = String::from_utf8_lossy(&bytes);
             buffer.push_str(&text);
 

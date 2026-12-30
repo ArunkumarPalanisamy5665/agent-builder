@@ -5,25 +5,28 @@ pub mod shell;
 use serde_json::json;
 use crate::providers::types::{ToolDefinition, ToolDefinitionFunction};
 
-pub fn tool_definitions() -> Vec<ToolDefinition> {
-    vec![
-        ToolDefinition {
+pub fn tool_definitions(include_symbol_index: bool) -> Vec<ToolDefinition> {
+    let mut defs = Vec::new();
+    if include_symbol_index {
+        defs.push(ToolDefinition {
             kind: "function".into(),
             function: ToolDefinitionFunction {
                 name: "find_symbols".into(),
-                description: "Search the persistent tree-sitter + SQLite symbol index (Dart, Kotlin, Rust, TypeScript, JavaScript, Python) for classes, structs, enums, interfaces, functions, and methods. Always prefer this first to locate definitions with minimal tokens.".into(),
+                description: "Find symbol defs (path:start-end kind name). Prefer first over search_text.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Symbol name or substring" },
-                        "kind": { "type": "string", "description": "Optional filter: class, struct, enum, interface, trait, mixin, extension, object, function, method" },
-                        "language": { "type": "string", "description": "Optional filter: dart, kotlin, rust, typescript, tsx, javascript, python" },
-                        "max_results": { "type": "integer", "default": 25 }
+                        "query": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "language": { "type": "string" },
+                        "max_results": { "type": "integer", "default": 20 }
                     },
                     "required": ["query"]
                 }),
             },
-        },
+        });
+    }
+    defs.extend(vec![
         ToolDefinition {
             kind: "function".into(),
             function: ToolDefinitionFunction {
@@ -115,5 +118,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 }),
             },
         },
-    ]
+    ]);
+    defs
 }
