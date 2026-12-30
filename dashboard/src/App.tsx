@@ -151,6 +151,10 @@ export default function App() {
   const [connected, setConnected] = useState(false);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(235);
+  const [chatWidth, setChatWidth] = useState(380);
+  const [contextChips, setContextChips] = useState<string[]>([]);
   const [activePanel, setActivePanel] = useState<SidebarPanel>('files');
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -343,14 +347,36 @@ export default function App() {
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
   const activeExt = activeTab?.path.split('.').pop()?.toLowerCase() || '';
 
-  const mention = (ref: string) => setPrompt((p) => (p ? `${p} @${ref} ` : `@${ref} `));
+  const mention = (ref: string) => {
+    setContextChips((prev) => (prev.includes(ref) ? prev : [...prev, ref]));
+  };
 
-  const sendChat = async (e?: React.FormEvent) => {
+  const startResize = (side: 'left' | 'right', e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = side === 'left' ? sidebarWidth : chatWidth;
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      if (side === 'left') setSidebarWidth(Math.max(170, Math.min(420, startW + dx)));
+      else setChatWidth(Math.max(280, Math.min(620, startW - dx)));
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const sendChat = async (e?: React.FormEvent, overrideText?: string) => {
     e?.preventDefault();
-    const p = prompt.trim();
-    if (!p || running) return;
+    const raw = (overrideText ?? prompt).trim();
+    if (!raw || running) return;
+    const chipPrefix = contextChips.length ? `${contextChips.map((c) => `@${c}`).join(' ')} ` : '';
+    const p = `${chipPrefix}${raw}`.trim();
     setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'user', text: p }]);
-    setPrompt('');
+    if (!overrideText) setPrompt('');
+    setContextChips([]);
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: authHeaders,
@@ -485,23 +511,58 @@ export default function App() {
     );
   }
 
-  return (
-    <div className={`ide-shell ${sidebarOpen ? '' : 'no-sidebar'}`}>
-      {/* 1. Far-left Activity Bar */}
-      <nav className="activity-bar">
-        <button className={`act-btn ${activePanel === 'files' && sidebarOpen ? 'active' : ''}`} title="Explorer" onClick={() => togglePanel('files')}>Files</button>
-        <button className={`act-btn ${activePanel === 'search' && sidebarOpen ? 'active' : ''}`} title="Search" onClick={() => togglePanel('search')}>⌕</button>
-        <button className={`act-btn ${activePanel === 'git' && sidebarOpen ? 'active' : ''}`} title="Source Control" onClick={() => togglePanel('git')}>
-          ⎇{gitFiles.length > 0 && <span className="act-badge">{gitFiles.length}</span>}
-        </button>
-        <button className={`act-btn ${activePanel === 'snapshots' && sidebarOpen ? 'active' : ''}`} title="Snapshots" onClick={() => togglePanel('snapshots')}>
-          ↺{snapshots.length > 0 && <span className="act-badge">{snapshots.length}</span>}
-        </button>
-        <button className={`act-btn ${activePanel === 'models' && sidebarOpen ? 'active' : ''}`} title="Models & Quota" onClick={() => togglePanel('models')}>⚡</button>
-      </nav>
+  const activeFileSnap = activeTab
+    ? snapshots.find((s) => s.target_path.endsWith(activeTab.path))
+    : undefined;
 
-      {/* 2. Collapsible Sidebar */}
-      <aside className="sidebar-left">
+  return (
+    <div className="ide-shell">
+      {/* Top IDE Titlebar (from agent-builder style) */}
+      <header className="titlebar">
+        <div className="title-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="6" fill="#3b82f6" />
+            <path d="M7 16L12 6L17 16H14.2L12 11.4L9.8 16H7Z" fill="#fff" />
+          </svg>
+          <span>master-agent</span>
+        </div>
+        <div className="title-center">
+          {status.project_root.split('/').pop()}
+          {activeTab ? ` — ${activeTab.label}` : ''}
+        </div>
+        <div className="title-actions">
+          <button className="tb-btn" title="Workspaces Welcome" onClick={() => setActiveTabId(null)}>⌂</button>
+          <button className={`tb-btn ${sidebarOpen ? 'active' : ''}`} title="Toggle Sidebar" onClick={() => setSidebarOpen((v) => !v)}>◧</button>
+          <button className={`tb-btn ${chatOpen ? 'active' : ''}`} title="Toggle Agent Chat" onClick={() => setChatOpen((v) => !v)}>◨</button>
+        </div>
+      </header>
+
+      <div className="workbench">
+        {/* 1. Far-left Activity Bar (crisp SVG icons) */}
+        <nav className="activity-bar">
+          <button className={`act-btn ${activePanel === 'files' && sidebarOpen ? 'active' : ''}`} title="Explorer" onClick={() => togglePanel('files')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H5a2 2 0 0 0-2 2z" /></svg>
+          </button>
+          <button className={`act-btn ${activePanel === 'search' && sidebarOpen ? 'active' : ''}`} title="Search" onClick={() => togglePanel('search')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
+          </button>
+          <button className={`act-btn ${activePanel === 'git' && sidebarOpen ? 'active' : ''}`} title="Source Control" onClick={() => togglePanel('git')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><circle cx="6" cy="6" r="2.5" /><circle cx="18" cy="6" r="2.5" /><circle cx="6" cy="18" r="2.5" /><path d="M6 8.5v7M18 8.5c0 4-12 3-12 7" /></svg>
+            {gitFiles.length > 0 && <span className="act-badge">{gitFiles.length}</span>}
+          </button>
+          <button className={`act-btn ${activePanel === 'snapshots' && sidebarOpen ? 'active' : ''}`} title="Snapshots" onClick={() => togglePanel('snapshots')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>
+            {snapshots.length > 0 && <span className="act-badge">{snapshots.length}</span>}
+          </button>
+          <button className={`act-btn ${activePanel === 'models' && sidebarOpen ? 'active' : ''}`} title="Providers & Quota" onClick={() => togglePanel('models')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z" /></svg>
+          </button>
+        </nav>
+
+        {/* 2. Collapsible Resizable Sidebar */}
+        {sidebarOpen && (
+          <>
+            <aside className="sidebar-left" style={{ width: sidebarWidth }}>
         <div className="sidebar-hdr">
           <span>{activePanel}</span>
           <span className="mono" style={{ fontSize: 10 }}>{status.index_stats?.total_symbols ?? 0} syms</span>
@@ -583,8 +644,11 @@ export default function App() {
           )}
         </div>
       </aside>
+            <div className="resizer" onMouseDown={(e) => startResize('left', e)} />
+          </>
+        )}
 
-      {/* 3. Center Code Editor with Multi-File Tabs + Breadcrumb */}
+      {/* 3. Center Code Editor with Multi-File Tabs + Breadcrumb + Welcome Workspaces */}
       <main className="editor-pane">
         <div className="tab-bar">
           {tabs.map((t) => (
@@ -598,7 +662,12 @@ export default function App() {
           <>
             <div className="breadcrumb">
               <span>{activeTab.path.replaceAll('/', ' › ')}</span>
-              <button className="btn-sm" style={{ padding: '1px 6px', fontSize: 10.5 }} onClick={() => mention(activeTab.path)}>@ Add to Chat</button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {activeFileSnap && (
+                  <button className="btn-sm" style={{ padding: '1px 6px', fontSize: 10.5 }} onClick={() => rollback(activeFileSnap.id)}>↶ Rollback</button>
+                )}
+                <button className="btn-sm" style={{ padding: '1px 6px', fontSize: 10.5 }} onClick={() => mention(activeTab.path)}>@ Add to Chat</button>
+              </div>
             </div>
             <div className="code-scroll">
               {activeTab.kind === 'diff'
@@ -613,14 +682,27 @@ export default function App() {
           </>
         ) : (
           <div className="empty-editor">
-            <div style={{ fontSize: 15, color: 'var(--text)' }}>master-agent</div>
-            <div>Click any file in the Explorer to view it here.</div>
+            <div style={{ fontSize: 17, fontWeight: 600, color: 'var(--text-bright)' }}>master-agent IDE</div>
+            <div style={{ fontSize: 12.5 }}>Open a workspace or click any file in the Explorer.</div>
+            <div className="welcome-card-list">
+              {projects.slice(0, 8).map((p) => (
+                <div key={p.path} className="ws-item" onClick={() => selectProject(p.path)}>
+                  <span>📁 {p.name}</span>
+                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                    {p.path === status.project_root ? 'active' : 'open'}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </main>
 
       {/* 4. Right Antigravity-style Agent Chat Pane */}
-      <section className="agent-pane">
+      {chatOpen && (
+        <>
+          <div className="resizer" onMouseDown={(e) => startResize('right', e)} />
+          <section className="agent-pane" style={{ width: chatWidth }}>
         <div className="agent-hdr">
           <span className="agent-title">{status.project_root.split('/').pop()} — Agent</span>
           <div className="agent-actions">
@@ -631,9 +713,16 @@ export default function App() {
 
         <div className="chat-scroll">
           {items.length === 0 && (
-            <div className="chat-assistant" style={{ color: 'var(--muted)' }}>
-              Ask anything about this repo. Click <strong>@</strong> on any file in the Explorer to target exact code.
-              {status.mock_mode && '\nMock mode active (0 API quota). Try "edit demo note" or "delete demo note".'}
+            <div className="greeting-box">
+              <h2>What are we building today?</h2>
+              <div style={{ fontSize: 12 }}>
+                {status.mock_mode ? 'Mock mode active (0 API quota).' : 'Strict free-tier routing active.'}
+              </div>
+              <div className="quick-chips">
+                <button className="plan-pill" onClick={() => sendChat(undefined, 'edit demo note')}>Edit demo note</button>
+                <button className="plan-pill" onClick={() => sendChat(undefined, 'delete demo note')}>Delete guard</button>
+                <button className="plan-pill" onClick={() => setPrompt('add auth and billing')}>Try split plan</button>
+              </div>
             </div>
           )}
           {items.map((item) => {
@@ -668,6 +757,16 @@ export default function App() {
         )}
 
         <form className="composer-wrap" onSubmit={sendChat}>
+          {contextChips.length > 0 && (
+            <div className="context-chips">
+              {contextChips.map((c) => (
+                <span key={c} className="chip">
+                  @{c.split('/').pop()}
+                  <button type="button" onClick={() => setContextChips((p) => p.filter((x) => x !== c))}>×</button>
+                </span>
+              ))}
+            </div>
+          )}
           <textarea
             className="composer-input"
             rows={2}
@@ -679,7 +778,7 @@ export default function App() {
                 sendChat();
               }
             }}
-            placeholder={running ? 'Agent is running...' : 'Ask master-agent... (Enter to send)'}
+            placeholder={running ? 'Agent is running...' : 'Ask anything, @ to mention files...'}
             disabled={running}
           />
           <div className="composer-footer">
@@ -706,7 +805,10 @@ export default function App() {
             )}
           </div>
         </form>
-      </section>
+          </section>
+        </>
+      )}
+      </div>
 
       {/* 5. Bottom Status Bar */}
       <footer className="status-bar">
