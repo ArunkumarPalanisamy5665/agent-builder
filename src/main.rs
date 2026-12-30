@@ -88,13 +88,70 @@ async fn main() -> Result<()> {
             master_agent::server::serve(root, cfg, port, token, mock, sym_idx, dist).await?;
         }
         Commands::Orchestrate {
+            task,
             plan_file,
+            model,
+            mock,
             mode,
             max_parallel,
             test_cmd,
         } => {
-            let raw = std::fs::read_to_string(&plan_file)?;
-            let plan = master_agent::orchestrator::parse_and_validate_plan(&raw)?;
+            let plan = if let Some(path) = plan_file {
+                let raw = std::fs::read_to_string(&path)?;
+                master_agent::orchestrator::parse_and_validate_plan(&raw)?
+            } else if let Some(task_prompt) = task {
+                let decision = if mock {
+                    master_agent::orchestrator::mock_plan_for_task(&task_prompt)
+                } else {
+                    let (models, _) = discover_models(&root, &cfg, false).await?;
+                    let mut router = ModelRouter::new(cfg.clone(), models)?
+                        .with_cooldown_file(state_dir(&root).join("cooldowns.json"));
+                    master_agent::orchestrator::plan_with_model(
+                        &mut router,
+                        &task_prompt,
+                        "",
+                        model.as_deref(),
+                    )
+                    .await
+                };
+                match decision {
+                    master_agent::orchestrator::PlanDecision::FallbackToSingle { reason } => {
+                        println!("Falling back to single agent: {}", reason);
+                        let sym_idx = open_and_sync_index(&root).ok();
+                        let (models, _) = discover_models(&root, &cfg, false).await?;
+                        let mut router = ModelRouter::new(cfg.clone(), models)?
+                            .with_cooldown_file(state_dir(&root).join("cooldowns.json"));
+                        let agent_cfg = AgentConfig {
+                            mode,
+                            category: RouteCategory::Code,
+                            override_model: model,
+                            max_steps: cfg.max_agent_steps,
+                            max_task_tokens: cfg.max_task_tokens,
+                            compaction_threshold_tokens: cfg.compaction_threshold_tokens,
+                            max_tool_output_chars: cfg.max_tool_output_chars,
+                            compaction_trigger_ratio: cfg.compaction_trigger_ratio,
+                            keep_recent_messages: cfg.keep_recent_messages,
+                        };
+                        let mut session = AgentSession::new(&root, agent_cfg, sym_idx);
+                        session.run_turn(&mut router, &task_prompt).await?;
+                        return Ok(());
+                    }
+                    master_agent::orchestrator::PlanDecision::Ready(p) => p,
+                }
+            } else {
+                anyhow::bail!("Provide either --task \"...\" or --plan-file <path>");
+            };
+
+            println!("{}", master_agent::orchestrator::format_plan_preview(&plan));
+            eprint!("\n[APPROVAL REQUIRED] Run this plan? [y/N]: ");
+            io::stderr().flush()?;
+            let mut confirm = String::new();
+            io::stdin().read_line(&mut confirm)?;
+            if !matches!(confirm.trim().to_lowercase().as_str(), "y" | "yes") {
+                println!("Plan cancelled by user. No worktrees created.");
+                return Ok(());
+            }
+
             let ocfg = master_agent::orchestrator::OrchestratorConfig {
                 max_parallel,
                 mode,

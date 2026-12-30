@@ -238,3 +238,45 @@ fn indexer_and_search_ignore_master_agent_worktrees() {
     let grep_out = search_text(root, "GhostWorktreeClass", ".", 10).unwrap();
     assert_eq!(grep_out, "No matches found.");
 }
+
+#[test]
+fn mock_planner_falls_back_on_invalid_or_small_tasks_and_plans_big_tasks() {
+    use master_agent::orchestrator::{mock_plan_for_task, PlanDecision};
+
+    match mock_plan_for_task("invalid planner response") {
+        PlanDecision::FallbackToSingle { reason } => {
+            assert!(reason.contains("Invalid planner output"));
+        }
+        PlanDecision::Ready(_) => panic!("Expected fallback for invalid planner JSON"),
+    }
+
+    match mock_plan_for_task("fix small typo in readme") {
+        PlanDecision::FallbackToSingle { reason } => {
+            assert!(reason.contains("small task") || reason.contains("<= 1"));
+        }
+        PlanDecision::Ready(_) => panic!("Expected fallback for small single-file task"),
+    }
+
+    match mock_plan_for_task("add auth and billing screens") {
+        PlanDecision::Ready(plan) => {
+            assert_eq!(plan.subtasks.len(), 2);
+            let preview = master_agent::orchestrator::format_plan_preview(&plan);
+            assert!(preview.contains("t1"));
+            assert!(preview.contains("t2"));
+        }
+        PlanDecision::FallbackToSingle { reason } => {
+            panic!("Expected Ready plan, got fallback: {}", reason);
+        }
+    }
+}
+
+#[test]
+fn classify_planner_output_rejects_cycles_and_traversal() {
+    use master_agent::orchestrator::{classify_planner_output, PlanDecision};
+
+    let bad_path = r#"{"summary":"escape","subtasks":[{"id":"t1","title":"A","target_files":["../secret"]},{"id":"t2","title":"B","target_files":["b.txt"]}]}"#;
+    assert!(matches!(classify_planner_output(bad_path), PlanDecision::FallbackToSingle { .. }));
+
+    let cycle = r#"{"summary":"cycle","subtasks":[{"id":"t1","title":"A","depends_on":["t2"],"target_files":["a.txt"]},{"id":"t2","title":"B","depends_on":["t1"],"target_files":["b.txt"]}]}"#;
+    assert!(matches!(classify_planner_output(cycle), PlanDecision::FallbackToSingle { .. }));
+}

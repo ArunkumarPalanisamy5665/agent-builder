@@ -28,6 +28,13 @@ interface UsageStats {
   compacted: number;
 }
 
+interface SubTaskItem {
+  id: string;
+  title: string;
+  status: 'queued' | 'running' | 'passed' | 'failed' | 'conflict';
+  detail: string;
+}
+
 interface SnapshotItem {
   id: string;
   created_at: string;
@@ -79,6 +86,7 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<Mode>('ask');
   const [selectedModel, setSelectedModel] = useState<string>('');
+  const [subtasks, setSubtasks] = useState<SubTaskItem[]>([]);
   const endRef = useRef<HTMLDivElement>(null);
 
   const authHeaders = useMemo(
@@ -173,6 +181,21 @@ export default function App() {
         case 'approval_required':
           setApproval({ id: msg.id, reason: msg.reason, category: msg.category, diff: msg.diff });
           break;
+        case 'sub_task_update':
+          setSubtasks((prev) => {
+            const idx = prev.findIndex((s) => s.id === msg.id);
+            const nextItem: SubTaskItem = {
+              id: msg.id,
+              title: msg.title,
+              status: msg.status,
+              detail: msg.detail || '',
+            };
+            if (idx === -1) return [...prev, nextItem];
+            const copy = [...prev];
+            copy[idx] = nextItem;
+            return copy;
+          });
+          break;
         case 'usage':
           setUsage(msg);
           break;
@@ -216,6 +239,24 @@ export default function App() {
   const clearHistory = async () => {
     await fetch('/api/clear', { method: 'POST', headers: authHeaders });
     setItems([]);
+    setSubtasks([]);
+  };
+
+  const runPlan = async () => {
+    const p = prompt.trim();
+    if (!p || running) return;
+    setSubtasks([]);
+    setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'user', text: `[plan] ${p}` }]);
+    setPrompt('');
+    const res = await fetch('/api/orchestrate', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ task: p, model: selectedModel || undefined }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Orchestrate failed' }));
+      setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'error', text: err.error || 'Orchestrate failed' }]);
+    }
   };
 
   const switchMode = async (m: Mode) => {
@@ -343,8 +384,8 @@ export default function App() {
 
         {approval && (
           <div className="approval-card">
-            <div style={{ fontSize: 13 }}>
-              <strong>Approval Required ({approval.category}):</strong> {approval.reason}
+            <div style={{ fontSize: 13, whiteSpace: 'pre-wrap' }}>
+              <strong>Approval Required ({approval.category}):</strong>{'\n'}{approval.reason}
             </div>
             {approval.diff && <div className="diff-box">{renderDiffLines(approval.diff)}</div>}
             <div className="approval-actions">
@@ -364,12 +405,28 @@ export default function App() {
           {running ? (
             <button type="button" className="danger" onClick={stopTurn}>Stop</button>
           ) : (
-            <button type="submit" className="primary" disabled={!prompt.trim()}>Send</button>
+            <>
+              <button type="button" className="secondary" disabled={!prompt.trim()} onClick={runPlan}>Plan</button>
+              <button type="submit" className="primary" disabled={!prompt.trim()}>Send</button>
+            </>
           )}
         </form>
       </main>
 
       <aside className="sidebar">
+        {subtasks.length > 0 && (
+          <div className="card">
+            <h3>Subtasks ({subtasks.length})</h3>
+            {subtasks.map((s) => (
+              <div key={s.id} className="kv" style={{ alignItems: 'center', gap: 6 }}>
+                <span className="mono" title={s.detail}>{s.id} · {s.title}</span>
+                <span className={`badge ${s.status === 'passed' ? 'ok' : s.status === 'failed' || s.status === 'conflict' ? 'err' : s.status === 'running' ? 'mock' : ''}`}>
+                  {s.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="card">
           <h3>Token Usage (Last Turn)</h3>
           {usage ? (

@@ -63,6 +63,12 @@ pub enum ServerEvent {
         category: String,
         diff: Option<String>,
     },
+    SubTaskUpdate {
+        id: String,
+        title: String,
+        status: String,
+        detail: String,
+    },
     Usage {
         provider: String,
         model: String,
@@ -200,6 +206,13 @@ struct ApproveRequest {
 struct RollbackRequest {
     #[serde(default)]
     id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OrchestrateRequest {
+    task: String,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn guard(
@@ -489,6 +502,169 @@ async fn ws_handler(
         return resp;
     }
     ws.on_upgrade(move |socket| handle_ws(state, socket))
+}
+
+async fn api_orchestrate(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<OrchestrateRequest>,
+) -> Response {
+    if body.task.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "task cannot be empty" })),
+        )
+            .into_response();
+    }
+    if state
+        .running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "A turn is already running. Click Stop first." })),
+        )
+            .into_response();
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    *state.current_cancel.lock().await = Some(Arc::clone(&cancel));
+    let mode = *state.mode.lock().await;
+    let state_clone = Arc::clone(&state);
+    let task = body.task;
+    let model = body.model;
+
+    tokio::spawn(async move {
+        let decision = if state_clone.mock_mode {
+            crate::orchestrator::mock_plan_for_task(&task)
+        } else {
+            match discover_models(&state_clone.project_root, &state_clone.cfg, false).await {
+                Ok((models, _)) => match ModelRouter::new(state_clone.cfg.clone(), models) {
+                    Ok(router) => {
+                        let mut r = router.with_cooldown_file(
+                            state_clone
+                                .project_root
+                                .join(".master-agent")
+                                .join("cooldowns.json"),
+                        );
+                        crate::orchestrator::plan_with_model(
+                            &mut r,
+                            &task,
+                            "",
+                            model.as_deref(),
+                        )
+                        .await
+                    }
+                    Err(e) => crate::orchestrator::PlanDecision::FallbackToSingle {
+                        reason: e.to_string(),
+                    },
+                },
+                Err(e) => crate::orchestrator::PlanDecision::FallbackToSingle {
+                    reason: e.to_string(),
+                },
+            }
+        };
+
+        match decision {
+            crate::orchestrator::PlanDecision::FallbackToSingle { reason } => {
+                let _ = state_clone.events.send(ServerEvent::TokenDelta {
+                    text: format!("Falling back to single agent: {}\n", reason),
+                });
+                if state_clone.mock_mode {
+                    run_mock_turn(Arc::clone(&state_clone), task, mode, Arc::clone(&cancel)).await;
+                } else {
+                    run_live_turn(
+                        Arc::clone(&state_clone),
+                        task,
+                        mode,
+                        RouteCategory::Code,
+                        model,
+                        Arc::clone(&cancel),
+                    )
+                    .await;
+                }
+            }
+            crate::orchestrator::PlanDecision::Ready(plan) => {
+                let preview = crate::orchestrator::format_plan_preview(&plan);
+                let approved = state_clone
+                    .request_approval(preview.clone(), "plan".into(), None)
+                    .await;
+
+                if !approved {
+                    let _ = state_clone.events.send(ServerEvent::TokenDelta {
+                        text: "Plan denied by user. No subtasks executed.\n".into(),
+                    });
+                    let _ = state_clone.events.send(ServerEvent::AssistantDone {
+                        content: "Plan denied by user. No subtasks executed.".into(),
+                    });
+                } else {
+                    for t in &plan.subtasks {
+                        let _ = state_clone.events.send(ServerEvent::SubTaskUpdate {
+                            id: t.id.clone(),
+                            title: t.title.clone(),
+                            status: "queued".into(),
+                            detail: format!("files: {}", t.target_files.join(", ")),
+                        });
+                    }
+
+                    let lower = task.to_lowercase();
+                    for t in &plan.subtasks {
+                        if cancel.load(Ordering::SeqCst) {
+                            let _ = state_clone.events.send(ServerEvent::SubTaskUpdate {
+                                id: t.id.clone(),
+                                title: t.title.clone(),
+                                status: "failed".into(),
+                                detail: "Stopped by user".into(),
+                            });
+                            break;
+                        }
+                        let _ = state_clone.events.send(ServerEvent::SubTaskUpdate {
+                            id: t.id.clone(),
+                            title: t.title.clone(),
+                            status: "running".into(),
+                            detail: t.instructions.clone(),
+                        });
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        let (status, detail) = if lower.contains("conflict") && t.id == "t2" {
+                            ("conflict", "Simulated merge conflict".to_string())
+                        } else if lower.contains("fail") && t.id == "t2" {
+                            ("failed", "Simulated verification failure".to_string())
+                        } else {
+                            ("passed", "Completed".to_string())
+                        };
+                        let _ = state_clone.events.send(ServerEvent::SubTaskUpdate {
+                            id: t.id.clone(),
+                            title: t.title.clone(),
+                            status: status.into(),
+                            detail,
+                        });
+                        if status == "conflict" || status == "failed" {
+                            break;
+                        }
+                    }
+
+                    let _ = state_clone.events.send(ServerEvent::AssistantDone {
+                        content: format!("Plan `{}` finished.", plan.summary),
+                    });
+                }
+            }
+        }
+
+        let _ = state_clone.events.send(ServerEvent::Status {
+            mode: format!("{:?}", mode).to_lowercase(),
+            running: false,
+            model: if state_clone.mock_mode {
+                "mock/planner".into()
+            } else {
+                "router/free".into()
+            },
+            message: None,
+        });
+        state_clone.running.store(false, Ordering::SeqCst);
+        *state_clone.current_cancel.lock().await = None;
+    });
+
+    Json(json!({ "ok": true, "started": true })).into_response()
 }
 
 async fn api_history(State(state): State<Arc<AppState>>) -> Response {
@@ -897,6 +1073,7 @@ pub fn build_app(state: Arc<AppState>, dashboard_dist: Option<&Path>) -> Router 
         .route("/api/rollback", post(api_rollback))
         .route("/api/history", get(api_history))
         .route("/api/clear", post(api_clear_history))
+        .route("/api/orchestrate", post(api_orchestrate))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

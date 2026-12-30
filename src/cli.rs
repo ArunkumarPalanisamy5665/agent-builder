@@ -83,11 +83,20 @@ pub enum Commands {
         #[arg(long)]
         watch: bool,
     },
-    /// Run a validated multi-agent plan across isolated Git worktrees (default max_parallel=1)
+    /// Run a task via the master orchestrator (model-generated plan or --plan-file, asks before running)
     Orchestrate {
-        /// Path to an ExecutionPlan JSON file
+        /// Natural-language task for the model to split into a plan (shows plan & asks approval first)
         #[arg(long)]
-        plan_file: PathBuf,
+        task: Option<String>,
+        /// Optional path to an ExecutionPlan JSON file
+        #[arg(long)]
+        plan_file: Option<PathBuf>,
+        /// Optional model override for planning
+        #[arg(long)]
+        model: Option<String>,
+        /// Use deterministic mock planner (0 API quota)
+        #[arg(long)]
+        mock: bool,
         #[arg(long, value_enum, default_value_t = AgentMode::Ask)]
         mode: AgentMode,
         /// Max concurrent worktree sub-agents (default 1 for free-tier rate limits)
