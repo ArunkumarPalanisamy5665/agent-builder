@@ -345,4 +345,42 @@ async fn ide_endpoints_enforce_auth_and_path_confinement() {
     assert_eq!(file.status(), StatusCode::OK);
     let fjson: serde_json::Value = file.json().await.unwrap();
     assert!(fjson["content"].as_str().unwrap().contains("class Hello"));
+
+    // Save file outside root -> 403
+    let bad_save = client
+        .post(format!("{}/api/file", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .json(&json!({ "path": "../pwned.txt", "content": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_save.status(), StatusCode::FORBIDDEN);
+
+    // Save valid file -> creates snapshot and persists edit
+    let good_save = client
+        .post(format!("{}/api/file", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .json(&json!({ "path": "hello.dart", "content": "class HelloUpdated {}\n" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_save.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(state.current_root().join("hello.dart")).unwrap(),
+        "class HelloUpdated {}\n"
+    );
+
+    // Create new file via /api/fs/create
+    let created = client
+        .post(format!("{}/api/fs/create", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .json(&json!({ "path": "new_note.md", "kind": "file" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    assert!(state.current_root().join("new_note.md").exists());
 }

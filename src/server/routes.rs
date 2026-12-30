@@ -241,6 +241,18 @@ struct SearchQuery {
     q: String,
 }
 
+#[derive(Deserialize)]
+struct SaveFileRequest {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct CreateFsRequest {
+    path: String,
+    kind: String,
+}
+
 fn guard(
     state: &AppState,
     headers: &HeaderMap,
@@ -982,6 +994,90 @@ async fn api_read_file_view(
     }
 }
 
+async fn api_save_file(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SaveFileRequest>,
+) -> Response {
+    let root = state.current_root();
+    let path = body.path.trim();
+    if path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing path" })),
+        )
+            .into_response();
+    }
+    if crate::security::policy::resolve_confined_path(&root, path).is_err() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "path outside project root" })),
+        )
+            .into_response();
+    }
+    match fs_tools::write_file(&root, path, &body.content) {
+        Ok(snap_id) => {
+            if let Some(arc) = state.current_symbol_index() {
+                if let Ok(mut idx) = arc.lock() {
+                    let _ = idx.update_file(&root.join(path));
+                }
+            }
+            Json(json!({ "ok": true, "path": path, "snapshot_id": snap_id })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_fs_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateFsRequest>,
+) -> Response {
+    let root = state.current_root();
+    let path = body.path.trim();
+    if path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing path" })),
+        )
+            .into_response();
+    }
+    let resolved = match crate::security::policy::resolve_confined_path(&root, path) {
+        Ok(p) => p,
+        Err(e) => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    if resolved.exists() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "path already exists" })),
+        )
+            .into_response();
+    }
+    if body.kind == "dir" {
+        match std::fs::create_dir_all(&resolved) {
+            Ok(_) => Json(json!({ "ok": true, "path": path, "kind": "dir" })).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    } else {
+        match fs_tools::write_file(&root, path, "") {
+            Ok(snap_id) => Json(json!({ "ok": true, "path": path, "kind": "file", "snapshot_id": snap_id })).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    }
+}
+
 async fn api_search_symbols_and_text(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
@@ -1460,7 +1556,8 @@ pub fn build_app(state: Arc<AppState>, dashboard_dist: Option<&Path>) -> Router 
         .route("/api/projects", get(api_list_projects))
         .route("/api/project", post(api_select_project))
         .route("/api/tree", get(api_tree))
-        .route("/api/file", get(api_read_file_view))
+        .route("/api/file", get(api_read_file_view).post(api_save_file))
+        .route("/api/fs/create", post(api_fs_create))
         .route("/api/search", get(api_search_symbols_and_text))
         .route("/api/git/status", get(api_git_status))
         .route("/api/git/diff", get(api_git_diff))

@@ -68,6 +68,7 @@ interface OpenTab {
   path: string;
   label: string;
   content: string;
+  savedContent?: string;
 }
 
 interface StatusPayload {
@@ -156,6 +157,7 @@ export default function App() {
   const [chatWidth, setChatWidth] = useState(380);
   const [contextChips, setContextChips] = useState<string[]>([]);
   const [activePanel, setActivePanel] = useState<SidebarPanel>('files');
+  const [saving, setSaving] = useState(false);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [projects, setProjects] = useState<ProjectOption[]>([]);
@@ -194,9 +196,72 @@ export default function App() {
     const data = await res.json();
     const id = `file:${data.path}`;
     const label = data.path.split('/').pop() || data.path;
-    setTabs((prev) => (prev.some((t) => t.id === id) ? prev : [...prev, { id, kind: 'file', path: data.path, label, content: data.content }]));
+    setTabs((prev) =>
+      prev.some((t) => t.id === id)
+        ? prev
+        : [...prev, { id, kind: 'file', path: data.path, label, content: data.content, savedContent: data.content }]
+    );
     setActiveTabId(id);
   };
+
+  const saveActiveFile = async () => {
+    const tab = tabs.find((t) => t.id === activeTabId && t.kind === 'file');
+    if (!tab || saving) return;
+    setSaving(true);
+    try {
+      const res = await fetch('/api/file', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ path: tab.path, content: tab.content }),
+      });
+      if (res.ok) {
+        setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, savedContent: tab.content } : t)));
+        refreshStatus(token, false);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const createEntry = async (kind: 'file' | 'dir') => {
+    const label = kind === 'dir' ? 'New folder path (relative):' : 'New file path (relative):';
+    const path = window.prompt(label)?.trim();
+    if (!path) return;
+    const res = await fetch('/api/fs/create', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ path, kind }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Create failed' }));
+      setItems((p) => [...p, { id: crypto.randomUUID(), kind: 'error', text: err.error || 'Create failed' }]);
+      return;
+    }
+    await loadWorkspace(token, false);
+    if (kind === 'file') openFile(path);
+  };
+
+  const flatFiles = useMemo(() => {
+    const out: string[] = [];
+    const walk = (nodes: TreeNode[]) => {
+      for (const n of nodes) {
+        if (n.kind === 'file') out.push(n.path);
+        else if (n.children) walk(n.children);
+      }
+    };
+    walk(tree);
+    return out;
+  }, [tree]);
+
+  const atMatch = useMemo(() => {
+    const m = prompt.match(/(?:^|\s)@([^\s]*)$/);
+    return m ? m[1].toLowerCase() : null;
+  }, [prompt]);
+
+  const atSuggestions = useMemo(() => {
+    if (atMatch === null) return [];
+    return flatFiles.filter((f) => f.toLowerCase().includes(atMatch)).slice(0, 8);
+  }, [atMatch, flatFiles]);
 
   const openDiffTab = (path: string, diff: string) => {
     const id = `diff:${path}`;
@@ -345,7 +410,7 @@ export default function App() {
   }, [items, approval]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
-  const activeExt = activeTab?.path.split('.').pop()?.toLowerCase() || '';
+  const isDirty = activeTab?.kind === 'file' && activeTab.savedContent !== undefined && activeTab.content !== activeTab.savedContent;
 
   const mention = (ref: string) => {
     setContextChips((prev) => (prev.includes(ref) ? prev : [...prev, ref]));
@@ -565,7 +630,15 @@ export default function App() {
             <aside className="sidebar-left" style={{ width: sidebarWidth }}>
         <div className="sidebar-hdr">
           <span>{activePanel}</span>
-          <span className="mono" style={{ fontSize: 10 }}>{status.index_stats?.total_symbols ?? 0} syms</span>
+          <div style={{ display: 'flex', gap: 2 }}>
+            {activePanel === 'files' && (
+              <>
+                <button className="tb-btn" title="New File" onClick={() => createEntry('file')}>+📄</button>
+                <button className="tb-btn" title="New Folder" onClick={() => createEntry('dir')}>+📁</button>
+              </>
+            )}
+            <button className="tb-btn" title="Refresh" onClick={() => loadWorkspace(token, false)}>↻</button>
+          </div>
         </div>
         <div style={{ padding: '6px 8px', borderBottom: '1px solid var(--border)' }}>
           <select className="project-select" value={status.project_root} onChange={(e) => selectProject(e.target.value)} disabled={running} title={status.project_root}>
@@ -651,34 +724,58 @@ export default function App() {
       {/* 3. Center Code Editor with Multi-File Tabs + Breadcrumb + Welcome Workspaces */}
       <main className="editor-pane">
         <div className="tab-bar">
-          {tabs.map((t) => (
-            <div key={t.id} className={`editor-tab ${t.id === activeTabId ? 'active' : ''}`} onClick={() => setActiveTabId(t.id)}>
-              <span>{t.label}</span>
-              <button className="tab-close" onClick={(e) => closeTab(t.id, e)}>×</button>
-            </div>
-          ))}
+          {tabs.map((t) => {
+            const tabDirty = t.kind === 'file' && t.savedContent !== undefined && t.content !== t.savedContent;
+            return (
+              <div key={t.id} className={`editor-tab ${t.id === activeTabId ? 'active' : ''}`} onClick={() => setActiveTabId(t.id)}>
+                <span>{tabDirty ? '• ' : ''}{t.label}</span>
+                <button className="tab-close" onClick={(e) => closeTab(t.id, e)}>×</button>
+              </div>
+            );
+          })}
         </div>
         {activeTab ? (
           <>
             <div className="breadcrumb">
               <span>{activeTab.path.replaceAll('/', ' › ')}</span>
               <div style={{ display: 'flex', gap: 6 }}>
+                {isDirty && (
+                  <button className="btn-sm btn-primary" style={{ padding: '1px 7px', fontSize: 10.5 }} onClick={saveActiveFile} disabled={saving}>
+                    {saving ? 'Saving...' : 'Save (⌘S)'}
+                  </button>
+                )}
                 {activeFileSnap && (
                   <button className="btn-sm" style={{ padding: '1px 6px', fontSize: 10.5 }} onClick={() => rollback(activeFileSnap.id)}>↶ Rollback</button>
                 )}
                 <button className="btn-sm" style={{ padding: '1px 6px', fontSize: 10.5 }} onClick={() => mention(activeTab.path)}>@ Add to Chat</button>
               </div>
             </div>
-            <div className="code-scroll">
-              {activeTab.kind === 'diff'
-                ? renderDiffLines(activeTab.content)
-                : activeTab.content.split('\n').map((line, i) => (
-                    <div key={i} className="code-row">
-                      <span className="code-ln">{i + 1}</span>
-                      {highlightCodeLine(line, activeExt)}
-                    </div>
+            {activeTab.kind === 'diff' ? (
+              <div className="code-scroll">{renderDiffLines(activeTab.content)}</div>
+            ) : (
+              <div className="editable-wrap">
+                <div className="editable-lines">
+                  {activeTab.content.split('\n').map((_, i) => (
+                    <div key={i}>{i + 1}</div>
                   ))}
-            </div>
+                </div>
+                <textarea
+                  className="editable-area"
+                  spellCheck={false}
+                  value={activeTab.content}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, content: val } : t)));
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      saveActiveFile();
+                    }
+                  }}
+                />
+              </div>
+            )}
           </>
         ) : (
           <div className="empty-editor">
@@ -757,6 +854,22 @@ export default function App() {
         )}
 
         <form className="composer-wrap" onSubmit={sendChat}>
+          {atSuggestions.length > 0 && (
+            <div className="file-popover">
+              {atSuggestions.map((f) => (
+                <div
+                  key={f}
+                  className="pop-item"
+                  onClick={() => {
+                    mention(f);
+                    setPrompt((p) => p.replace(/(?:^|\s)@[^\s]*$/, '').trim());
+                  }}
+                >
+                  @{f}
+                </div>
+              ))}
+            </div>
+          )}
           {contextChips.length > 0 && (
             <div className="context-chips">
               {contextChips.map((c) => (
