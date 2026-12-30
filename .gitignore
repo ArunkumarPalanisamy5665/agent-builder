@@ -1,4 +1,6 @@
 /target
 /.master-agent
+/dashboard/node_modules
+/dashboard/dist
 .env
 .DS_Store

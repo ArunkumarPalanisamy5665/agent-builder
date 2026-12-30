@@ -61,6 +61,22 @@ pub enum Commands {
         #[arg(long)]
         no_index: bool,
     },
+    /// Start the localhost-only v1 web dashboard (127.0.0.1, auth token, Host/Origin checks)
+    Serve {
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Optional explicit auth token (random 64-hex token generated if omitted)
+        #[arg(long)]
+        token: Option<String>,
+        /// Use built-in mock provider (0 API quota used)
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        no_index: bool,
+        /// Optional path to built dashboard/dist directory
+        #[arg(long)]
+        dashboard_dir: Option<PathBuf>,
+    },
     /// Build/sync the persistent tree-sitter + SQLite symbol index (Dart, Kotlin, Rust, TS, JS, Python)
     Index {
         /// Keep watching for file changes until Ctrl+C

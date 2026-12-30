@@ -5,5 +5,6 @@ pub mod index;
 pub mod providers;
 pub mod secrets;
 pub mod security;
+pub mod server;
 pub mod storage;
 pub mod tools;

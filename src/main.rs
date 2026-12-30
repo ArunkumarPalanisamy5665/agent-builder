@@ -36,6 +36,31 @@ async fn main() -> Result<()> {
     let root = cli.root.canonicalize().unwrap_or(cli.root);
 
     match cli.command {
+        Commands::Serve {
+            port,
+            token,
+            mock,
+            no_index,
+            dashboard_dir,
+        } => {
+            let sym_idx = if no_index {
+                None
+            } else {
+                open_and_sync_index(&root).ok()
+            };
+            let _watcher = sym_idx
+                .as_ref()
+                .and_then(|arc| start_watcher(&root, Arc::clone(arc)).ok());
+            let dist = dashboard_dir.or_else(|| {
+                let p = std::path::PathBuf::from("dashboard/dist");
+                if p.exists() {
+                    Some(p)
+                } else {
+                    None
+                }
+            });
+            master_agent::server::serve(root, cfg, port, token, mock, sym_idx, dist).await?;
+        }
         Commands::Index { watch } => {
             let mut idx = SymbolIndex::open(&root)?;
             let report = idx.sync()?;
