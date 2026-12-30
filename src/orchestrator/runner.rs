@@ -5,11 +5,16 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::agent::agent_loop::{AgentConfig, AgentSession};
+use crate::config::{state_dir, AppConfig};
 use crate::orchestrator::plan::{build_waves, ExecutionPlan, SubTask};
 use crate::orchestrator::worktree::{
     commit_worktree, create_worktree, current_branch, ensure_clean_repo,
     merge_branch_into_worktree, remove_worktree_if_merged, MergeOutcome,
 };
+use crate::providers::discovery::discover_models;
+use crate::providers::router::ModelRouter;
+use crate::providers::types::{DiscoveredModel, RouteCategory};
 use crate::security::policy::{evaluate_shell_command, Decision};
 use crate::security::AgentMode;
 use crate::tools::shell as shell_tools;
@@ -83,6 +88,54 @@ pub type SubAgentFn =
 pub type ApprovalFn =
     Arc<dyn Fn(ApprovalKind, String) -> BoxFuture<'static, bool> + Send + Sync>;
 
+pub type SubTaskEventFn = Arc<dyn Fn(String, String, String, String) + Send + Sync>;
+
+/// Shared real sub-agent factory used by BOTH the CLI `orchestrate` command and the
+/// dashboard `POST /api/orchestrate` endpoint (non-mock mode).
+/// Each subtask executes a real `AgentSession::run_turn` rooted strictly inside its isolated worktree.
+pub fn make_real_subagent_fn(
+    cfg: AppConfig,
+    project_root: PathBuf,
+    override_model: Option<String>,
+    preloaded_models: Option<Vec<DiscoveredModel>>,
+) -> SubAgentFn {
+    Arc::new(move |task, wt_path, sub_mode| {
+        let cfg_inner = cfg.clone();
+        let root_inner = project_root.clone();
+        let model_inner = override_model.clone();
+        let models_opt = preloaded_models.clone();
+        Box::pin(async move {
+            let models = match models_opt {
+                Some(m) => m,
+                None => discover_models(&root_inner, &cfg_inner, false).await?.0,
+            };
+            let mut router = ModelRouter::new(cfg_inner.clone(), models)?
+                .with_cooldown_file(state_dir(&root_inner).join("cooldowns.json"));
+            let agent_cfg = AgentConfig {
+                mode: sub_mode,
+                category: RouteCategory::Code,
+                override_model: model_inner,
+                max_steps: cfg_inner.max_agent_steps,
+                max_task_tokens: cfg_inner.max_task_tokens,
+                compaction_threshold_tokens: cfg_inner.compaction_threshold_tokens,
+                max_tool_output_chars: cfg_inner.max_tool_output_chars,
+                compaction_trigger_ratio: cfg_inner.compaction_trigger_ratio,
+                keep_recent_messages: cfg_inner.keep_recent_messages,
+            };
+            let mut session = AgentSession::new(&wt_path, agent_cfg, None);
+            let sub_prompt = format!(
+                "Subtask `{}`: {}\nTarget files: {}\nInstructions:\n{}\nMake only the changes required for this subtask inside the worktree.",
+                task.id,
+                task.title,
+                task.target_files.join(", "),
+                task.instructions
+            );
+            session.run_turn(&mut router, &sub_prompt).await?;
+            Ok(format!("Subtask `{}` completed in {}", task.id, wt_path.display()))
+        })
+    })
+}
+
 async fn run_policy_checked_cmd(
     mode: AgentMode,
     cmd: &str,
@@ -122,6 +175,17 @@ pub async fn run_orchestrated(
     exec_subagent: SubAgentFn,
     approve: ApprovalFn,
 ) -> Result<OrchestratorResult> {
+    run_orchestrated_with_events(repo_root, plan, cfg, exec_subagent, approve, None).await
+}
+
+pub async fn run_orchestrated_with_events(
+    repo_root: &Path,
+    plan: &ExecutionPlan,
+    cfg: &OrchestratorConfig,
+    exec_subagent: SubAgentFn,
+    approve: ApprovalFn,
+    on_event: Option<SubTaskEventFn>,
+) -> Result<OrchestratorResult> {
     // Rule 1: refuse dirty working tree (never stash, reset, or discard).
     ensure_clean_repo(repo_root)?;
     let user_branch = current_branch(repo_root)?;
@@ -147,6 +211,17 @@ pub async fn run_orchestrated(
     let mut outcomes: Vec<SubTaskOutcome> = Vec::new();
     let mut stopped_reason: Option<String> = None;
 
+    if let Some(ref emit) = on_event {
+        for t in &plan.subtasks {
+            emit(
+                t.id.clone(),
+                t.title.clone(),
+                "queued".into(),
+                format!("files: {}", t.target_files.join(", ")),
+            );
+        }
+    }
+
     for wave in waves {
         let mut handles = Vec::new();
         for task in wave {
@@ -154,9 +229,18 @@ pub async fn run_orchestrated(
             let sem_c = Arc::clone(&sem);
             let exec_c = Arc::clone(&exec_subagent);
             let approve_c = Arc::clone(&approve);
+            let event_c = on_event.clone();
             let mode = cfg.mode;
             handles.push(tokio::spawn(async move {
                 let _permit = sem_c.acquire_owned().await.expect("semaphore open");
+                if let Some(ref emit) = event_c {
+                    emit(
+                        task.id.clone(),
+                        task.title.clone(),
+                        "running".into(),
+                        task.instructions.clone(),
+                    );
+                }
                 let agent_res = exec_c(task.clone(), wt_path.clone(), mode).await;
                 let mut outcome = SubTaskOutcome {
                     id: task.id.clone(),
@@ -213,6 +297,14 @@ pub async fn run_orchestrated(
 
         for mut out in wave_results {
             if out.status != SubTaskStatus::Passed {
+                if let Some(ref emit) = on_event {
+                    let st = if out.status == SubTaskStatus::Conflict {
+                        "conflict"
+                    } else {
+                        "failed"
+                    };
+                    emit(out.id.clone(), out.id.clone(), st.into(), out.detail.clone());
+                }
                 stopped_reason = Some(format!("Subtask `{}` failed ({:?}): {}", out.id, out.status, out.detail));
                 outcomes.push(out);
                 break;
@@ -223,6 +315,9 @@ pub async fn run_orchestrated(
                 MergeOutcome::Conflict { files } => {
                     out.status = SubTaskStatus::Conflict;
                     out.detail = format!("Merge conflict on files: {:?}", files);
+                    if let Some(ref emit) = on_event {
+                        emit(out.id.clone(), out.id.clone(), "conflict".into(), out.detail.clone());
+                    }
                     stopped_reason = Some(format!("Conflict merging `{}` into integration: {:?}", out.id, files));
                     outcomes.push(out);
                     break;
@@ -236,6 +331,9 @@ pub async fn run_orchestrated(
                         if !ok {
                             out.status = SubTaskStatus::Failed;
                             out.detail = format!("Full tests failed after merging `{}`: {}", out.id, detail);
+                            if let Some(ref emit) = on_event {
+                                emit(out.id.clone(), out.id.clone(), "failed".into(), out.detail.clone());
+                            }
                             stopped_reason = Some(out.detail.clone());
                             // Keep task worktree & integration worktree intact (Rule 5).
                             outcomes.push(out);
@@ -244,6 +342,9 @@ pub async fn run_orchestrated(
                     }
                     // Rule 5: only clean up cleanly merged & verified task worktrees.
                     out.cleaned_up = remove_worktree_if_merged(repo_root, &out.worktree_path, &out.branch, true)?;
+                    if let Some(ref emit) = on_event {
+                        emit(out.id.clone(), out.id.clone(), "passed".into(), out.detail.clone());
+                    }
                     outcomes.push(out);
                 }
             }

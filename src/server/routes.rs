@@ -597,7 +597,7 @@ async fn api_orchestrate(
                     let _ = state_clone.events.send(ServerEvent::AssistantDone {
                         content: "Plan denied by user. No subtasks executed.".into(),
                     });
-                } else {
+                } else if state_clone.mock_mode {
                     for t in &plan.subtasks {
                         let _ = state_clone.events.send(ServerEvent::SubTaskUpdate {
                             id: t.id.clone(),
@@ -606,7 +606,6 @@ async fn api_orchestrate(
                             detail: format!("files: {}", t.target_files.join(", ")),
                         });
                     }
-
                     let lower = task.to_lowercase();
                     for t in &plan.subtasks {
                         if cancel.load(Ordering::SeqCst) {
@@ -630,7 +629,7 @@ async fn api_orchestrate(
                         } else if lower.contains("fail") && t.id == "t2" {
                             ("failed", "Simulated verification failure".to_string())
                         } else {
-                            ("passed", "Completed".to_string())
+                            ("passed", "Mock completed".to_string())
                         };
                         let _ = state_clone.events.send(ServerEvent::SubTaskUpdate {
                             id: t.id.clone(),
@@ -642,10 +641,66 @@ async fn api_orchestrate(
                             break;
                         }
                     }
-
                     let _ = state_clone.events.send(ServerEvent::AssistantDone {
-                        content: format!("Plan `{}` finished.", plan.summary),
+                        content: format!("Mock plan `{}` finished.", plan.summary),
                     });
+                } else {
+                    // REAL execution path — identical to CLI `orchestrate`!
+                    let ocfg = crate::orchestrator::OrchestratorConfig {
+                        max_parallel: 1,
+                        mode,
+                        full_test_cmd: None,
+                    };
+                    let exec = crate::orchestrator::make_real_subagent_fn(
+                        state_clone.cfg.clone(),
+                        state_clone.project_root.clone(),
+                        model.clone(),
+                        None,
+                    );
+                    let st_ap = Arc::clone(&state_clone);
+                    let approve: crate::orchestrator::runner::ApprovalFn =
+                        Arc::new(move |kind, reason| {
+                            let st = Arc::clone(&st_ap);
+                            Box::pin(async move {
+                                st.request_approval(reason, format!("{:?}", kind), None).await
+                            })
+                        });
+                    let tx_ev = state_clone.events.clone();
+                    let on_event: crate::orchestrator::SubTaskEventFn =
+                        Arc::new(move |id, title, status, detail| {
+                            let _ = tx_ev.send(ServerEvent::SubTaskUpdate {
+                                id,
+                                title,
+                                status,
+                                detail,
+                            });
+                        });
+                    match crate::orchestrator::run_orchestrated_with_events(
+                        &state_clone.project_root,
+                        &plan,
+                        &ocfg,
+                        exec,
+                        approve,
+                        Some(on_event),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            let msg = match res.stopped_reason {
+                                Some(r) => format!("Orchestration stopped: {}", r),
+                                None if res.merged_to_user_branch => {
+                                    format!("Plan `{}` merged to `{}`.", plan.summary, res.user_branch)
+                                }
+                                None => format!("Plan `{}` finished.", plan.summary),
+                            };
+                            let _ = state_clone.events.send(ServerEvent::AssistantDone { content: msg });
+                        }
+                        Err(e) => {
+                            let _ = state_clone.events.send(ServerEvent::Error {
+                                message: e.to_string(),
+                            });
+                        }
+                    }
                 }
             }
         }

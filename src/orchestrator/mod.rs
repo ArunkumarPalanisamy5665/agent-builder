@@ -9,7 +9,7 @@ pub use planner::{
     PlanDecision,
 };
 pub use runner::{
-    run_orchestrated, ApprovalKind, OrchestratorConfig, OrchestratorResult, SubTaskOutcome,
-    SubTaskStatus,
+    make_real_subagent_fn, run_orchestrated, run_orchestrated_with_events, ApprovalKind,
+    OrchestratorConfig, OrchestratorResult, SubTaskEventFn, SubTaskOutcome, SubTaskStatus,
 };
 pub use worktree::{ensure_clean_repo, is_path_ignored_worktree};
