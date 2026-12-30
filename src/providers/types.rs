@@ -130,10 +130,29 @@ pub struct ToolDefinitionFunction {
     pub parameters: Value,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+    /// `true` if estimated from character count because the provider omitted `usage`.
+    pub estimated: bool,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, other: &TokenUsage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+        self.estimated = self.estimated || other.estimated;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamResponse {
     pub provider_id: String,
     pub model_id: String,
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: TokenUsage,
 }

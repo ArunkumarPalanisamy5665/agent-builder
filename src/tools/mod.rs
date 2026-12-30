@@ -10,6 +10,23 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             kind: "function".into(),
             function: ToolDefinitionFunction {
+                name: "find_symbols".into(),
+                description: "Search the persistent tree-sitter + SQLite symbol index (Dart, Kotlin, Rust, TypeScript, JavaScript, Python) for classes, structs, enums, interfaces, functions, and methods. Always prefer this first to locate definitions with minimal tokens.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Symbol name or substring" },
+                        "kind": { "type": "string", "description": "Optional filter: class, struct, enum, interface, trait, mixin, extension, object, function, method" },
+                        "language": { "type": "string", "description": "Optional filter: dart, kotlin, rust, typescript, tsx, javascript, python" },
+                        "max_results": { "type": "integer", "default": 25 }
+                    },
+                    "required": ["query"]
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function".into(),
+            function: ToolDefinitionFunction {
                 name: "read_file".into(),
                 description: "Read a text file inside the project root with optional line range.".into(),
                 parameters: json!({

@@ -2,7 +2,7 @@
 name = "master-agent"
 version = "0.1.0"
 edition = "2021"
-description = "Fast Rust CLI coding agent with strict free-tier routing, streaming chat, Plan/Ask/Auto safety modes, and pre-edit snapshots."
+description = "Fast Rust CLI coding agent with strict free-tier routing, streaming chat, Plan/Ask/Auto safety modes, persistent symbol index, and pre-edit snapshots."
 
 [[bin]]
 name = "master-agent"
@@ -14,13 +14,22 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "5.0"
 futures-util = "0.3"
+notify = "8"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 similar = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
+tree-sitter = "0.25"
+tree-sitter-dart = "0.3"
+tree-sitter-javascript = "0.25"
+tree-sitter-kotlin-ng = "1.2"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
 uuid = { version = "1.12", features = ["v4"] }
 walkdir = "2.5"
 

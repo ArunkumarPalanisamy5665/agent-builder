@@ -7,6 +7,10 @@
   "defaultCooldownSeconds": 60,
   "quotaExhaustedCooldownSeconds": 3600,
   "maxAgentSteps": 25,
+  "maxTaskTokens": 24000,
+  "maxToolOutputChars": 8000,
+  "compactionTriggerRatio": 0.75,
+  "keepRecentMessages": 6,
   "providers": [
     {
       "id": "openrouter",

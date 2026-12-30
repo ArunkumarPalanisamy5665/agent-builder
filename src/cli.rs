@@ -7,7 +7,7 @@ use crate::security::AgentMode;
 #[command(
     name = "master-agent",
     version,
-    about = "Fast Rust CLI coding agent with strict free-tier routing, streaming chat, Plan/Ask/Auto modes, and snapshots"
+    about = "Fast Rust CLI coding agent with strict free-tier routing, streaming chat, persistent symbol index, Plan/Ask/Auto modes, and snapshots"
 )]
 pub struct Cli {
     /// Target project root directory
@@ -32,6 +32,10 @@ pub enum Commands {
         category: String,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        #[arg(long)]
+        max_steps: Option<usize>,
     },
     /// Run a single prompt end to end and exit
     Run {
@@ -42,6 +46,16 @@ pub enum Commands {
         category: String,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        #[arg(long)]
+        max_steps: Option<usize>,
+    },
+    /// Build/sync the persistent tree-sitter + SQLite symbol index (Dart, Kotlin, Rust, TS, JS, Python)
+    Index {
+        /// Keep watching for file changes until Ctrl+C
+        #[arg(long)]
+        watch: bool,
     },
     /// Manage API keys securely (macOS Keychain primary, 0600 .env fallback)
     Auth {

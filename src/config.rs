@@ -15,8 +15,29 @@ pub struct AppConfig {
     pub default_cooldown_seconds: u64,
     pub quota_exhausted_cooldown_seconds: u64,
     pub max_agent_steps: usize,
+    #[serde(default = "default_max_task_tokens")]
+    pub max_task_tokens: usize,
+    #[serde(default = "default_max_tool_output_chars")]
+    pub max_tool_output_chars: usize,
+    #[serde(default = "default_compaction_trigger_ratio")]
+    pub compaction_trigger_ratio: f64,
+    #[serde(default = "default_keep_recent_messages")]
+    pub keep_recent_messages: usize,
     pub providers: Vec<ProviderConfig>,
     pub routing: HashMap<String, RouteRule>,
+}
+
+fn default_max_task_tokens() -> usize {
+    24_000
+}
+fn default_max_tool_output_chars() -> usize {
+    8_000
+}
+fn default_compaction_trigger_ratio() -> f64 {
+    0.75
+}
+fn default_keep_recent_messages() -> usize {
+    6
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

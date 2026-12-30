@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+use crate::agent::context::{estimate_messages_tokens, estimate_tokens};
 use crate::config::{AppConfig, ProviderConfig};
 use crate::providers::types::{
-    ChatMessage, DiscoveredModel, RouteCategory, StreamResponse, ToolCall, ToolCallFunction,
-    ToolDefinition,
+    ChatMessage, DiscoveredModel, RouteCategory, StreamResponse, TokenUsage, ToolCall,
+    ToolCallFunction, ToolDefinition,
 };
 use crate::secrets::get_api_key;
 
@@ -192,6 +193,7 @@ impl ModelRouter {
             "model": model_id,
             "messages": messages,
             "stream": true,
+            "stream_options": { "include_usage": true },
             "temperature": 0.2
         });
         if !tools.is_empty() {
@@ -223,6 +225,7 @@ impl ModelRouter {
         let mut buffer = String::new();
         let mut full_content = String::new();
         let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
+        let mut api_usage: Option<TokenUsage> = None;
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| (None, e.to_string()))?;
@@ -244,6 +247,21 @@ impl ModelRouter {
                 let Ok(val) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+
+                if let Some(u) = val.get("usage").and_then(|v| v.as_object()) {
+                    let pt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let ct = u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let tt = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or((pt + ct) as u64) as usize;
+                    if tt > 0 {
+                        api_usage = Some(TokenUsage {
+                            prompt_tokens: pt,
+                            completion_tokens: ct,
+                            total_tokens: tt,
+                            estimated: false,
+                        });
+                    }
+                }
+
                 let Some(delta) = val
                     .get("choices")
                     .and_then(|c| c.as_array())
@@ -284,7 +302,7 @@ impl ModelRouter {
 
         let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
         indices.sort();
-        let tool_calls = indices
+        let tool_calls: Vec<ToolCall> = indices
             .into_iter()
             .filter_map(|i| {
                 let (id, name, arguments) = tool_acc.remove(&i)?;
@@ -303,11 +321,27 @@ impl ModelRouter {
             })
             .collect();
 
+        let usage = api_usage.unwrap_or_else(|| {
+            let prompt_tokens = estimate_messages_tokens(messages);
+            let tc_tokens: usize = tool_calls
+                .iter()
+                .map(|t| estimate_tokens(&t.function.name) + estimate_tokens(&t.function.arguments))
+                .sum();
+            let completion_tokens = estimate_tokens(&full_content) + tc_tokens;
+            TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+                estimated: true,
+            }
+        });
+
         Ok(StreamResponse {
             provider_id: provider.id.clone(),
             model_id: model_id.to_string(),
             content: full_content,
             tool_calls,
+            usage,
         })
     }
 }

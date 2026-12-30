@@ -1,10 +1,12 @@
 use anyhow::Result;
 use clap::Parser;
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 
-use master_agent::agent::agent_loop::AgentSession;
+use master_agent::agent::agent_loop::{AgentConfig, AgentSession};
 use master_agent::cli::{AuthCommands, Cli, Commands};
 use master_agent::config::AppConfig;
+use master_agent::index::{start_watcher, SymbolIndex};
 use master_agent::providers::discovery::discover_models;
 use master_agent::providers::router::ModelRouter;
 use master_agent::providers::types::RouteCategory;
@@ -21,6 +23,12 @@ fn parse_category(s: &str) -> RouteCategory {
     }
 }
 
+fn open_and_sync_index(root: &std::path::Path) -> Result<Arc<Mutex<SymbolIndex>>> {
+    let mut idx = SymbolIndex::open(root)?;
+    let _ = idx.sync()?;
+    Ok(Arc::new(Mutex::new(idx)))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -28,6 +36,33 @@ async fn main() -> Result<()> {
     let root = cli.root.canonicalize().unwrap_or(cli.root);
 
     match cli.command {
+        Commands::Index { watch } => {
+            let mut idx = SymbolIndex::open(&root)?;
+            let report = idx.sync()?;
+            let stats = idx.stats()?;
+            println!(
+                "Indexed {} file(s), skipped {} unchanged, removed {} ({} symbols across {} files) in {} ms",
+                report.indexed_files,
+                report.skipped_unchanged,
+                report.removed_files,
+                stats.total_symbols,
+                stats.total_files,
+                report.elapsed_ms
+            );
+            println!("Database: {}", idx.db_path().display());
+            if !stats.by_language.is_empty() {
+                println!("Symbols by language:");
+                for (lang, count) in stats.by_language {
+                    println!("  - {:<12}: {}", lang, count);
+                }
+            }
+            if watch {
+                let shared = Arc::new(Mutex::new(idx));
+                let _watcher = start_watcher(&root, shared)?;
+                println!("Watching {} for changes... (Ctrl+C to stop)", root.display());
+                tokio::signal::ctrl_c().await?;
+            }
+        }
         Commands::Auth { action } => match action {
             AuthCommands::Set { provider, key } => {
                 let p = cfg
@@ -120,34 +155,51 @@ async fn main() -> Result<()> {
             mode,
             category,
             model,
+            max_tokens,
+            max_steps,
         } => {
+            let sym_idx = open_and_sync_index(&root).ok();
             let (models, _) = discover_models(&root, &cfg, false).await?;
             let mut router = ModelRouter::new(cfg.clone(), models)?;
-            let mut session = AgentSession::new(
-                &root,
+            let agent_cfg = AgentConfig {
                 mode,
-                parse_category(&category),
-                model,
-                cfg.max_agent_steps,
-            );
+                category: parse_category(&category),
+                override_model: model,
+                max_steps: max_steps.unwrap_or(cfg.max_agent_steps),
+                max_task_tokens: max_tokens.unwrap_or(cfg.max_task_tokens),
+                max_tool_output_chars: cfg.max_tool_output_chars,
+                compaction_trigger_ratio: cfg.compaction_trigger_ratio,
+                keep_recent_messages: cfg.keep_recent_messages,
+            };
+            let mut session = AgentSession::new(&root, agent_cfg, sym_idx);
             session.run_turn(&mut router, &prompt).await?;
         }
         Commands::Chat {
             mode,
             category,
             model,
+            max_tokens,
+            max_steps,
         } => {
+            let sym_idx = open_and_sync_index(&root).ok();
+            let _watcher = sym_idx
+                .as_ref()
+                .and_then(|arc| start_watcher(&root, Arc::clone(arc)).ok());
             let (models, _) = discover_models(&root, &cfg, false).await?;
             let mut router = ModelRouter::new(cfg.clone(), models)?;
-            let mut session = AgentSession::new(
-                &root,
+            let agent_cfg = AgentConfig {
                 mode,
-                parse_category(&category),
-                model,
-                cfg.max_agent_steps,
-            );
+                category: parse_category(&category),
+                override_model: model,
+                max_steps: max_steps.unwrap_or(cfg.max_agent_steps),
+                max_task_tokens: max_tokens.unwrap_or(cfg.max_task_tokens),
+                max_tool_output_chars: cfg.max_tool_output_chars,
+                compaction_trigger_ratio: cfg.compaction_trigger_ratio,
+                keep_recent_messages: cfg.keep_recent_messages,
+            };
+            let mut session = AgentSession::new(&root, agent_cfg, sym_idx);
             println!(
-                "master-agent Phase 1 | root={} | mode={:?} | strict_free=ON",
+                "master-agent Phase 2 | root={} | mode={:?} | strict_free=ON | watcher=ON",
                 root.display(),
                 mode
             );

@@ -18,7 +18,8 @@ pub fn system_prompt(project_root: &Path, mode: AgentMode) -> String {
         "You are master-agent, a fast, careful coding assistant operating on project root `{}`.\n\
         {}\n\
         Rules:\n\
-        - Always read the relevant file before editing it.\n\
+        - Prefer `find_symbols` first to locate classes, structs, interfaces, functions, and methods (supports Dart, Kotlin, Rust, TypeScript, JavaScript, Python) with minimal tokens.\n\
+        - Use `read_file` with targeted `start_line` / `end_line` ranges based on symbol locations before editing.\n\
         - Use exact, minimal `edit_file` replacements.\n\
         - Never access files outside the project root.\n\
         - Keep answers concise, direct, and grounded in tool output.\n\
