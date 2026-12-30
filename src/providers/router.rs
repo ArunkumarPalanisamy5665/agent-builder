@@ -21,6 +21,11 @@ pub enum RouterError {
     FreeQuotaExhausted(String),
 }
 
+pub fn is_daily_quota_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("free-models-per-day") || lower.contains("free_daily_limit")
+}
+
 pub struct ModelRouter {
     cfg: AppConfig,
     client: reqwest::Client,
@@ -161,6 +166,16 @@ impl ModelRouter {
                     Err((status_opt, msg, retry_after)) => {
                         let key = format!("{}:{}", provider.id, model.model_id);
                         if status_opt == Some(429) {
+                            if is_daily_quota_error(&msg) {
+                                let cd = Duration::from_secs(self.cfg.quota_exhausted_cooldown_seconds);
+                                self.cooldowns.insert(key, Instant::now() + cd);
+                                eprintln!(
+                                    "[router] daily quota exhausted on {}:{} — skipping 429 retries",
+                                    provider.id, model.model_id
+                                );
+                                errors.push(format!("{}:{} -> 429 daily-quota-exhausted ({})", provider.id, model.model_id, msg));
+                                break;
+                            }
                             if retries_429 < MAX_429_RETRIES {
                                 let wait_secs = retry_after.unwrap_or(5).clamp(1, 30);
                                 eprintln!(

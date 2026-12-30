@@ -191,3 +191,13 @@ fn separate_compaction_threshold_triggers_independently_of_max_tokens() {
     assert!(messages[2].content.as_deref().unwrap().starts_with("[compacted tool output"));
     assert_eq!(messages[4].content.as_deref(), Some("recent small"));
 }
+
+#[test]
+fn detects_daily_quota_429_errors() {
+    use master_agent::providers::router::is_daily_quota_error;
+    assert!(is_daily_quota_error(
+        r#"HTTP 429: {"error":{"message":"Rate limit exceeded: free-models-per-day."}}"#
+    ));
+    assert!(is_daily_quota_error("free_daily_limit reached"));
+    assert!(!is_daily_quota_error("HTTP 429: Rate limit exceeded: requests per minute"));
+}
