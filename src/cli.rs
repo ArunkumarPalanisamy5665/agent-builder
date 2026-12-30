@@ -77,6 +77,15 @@ pub enum Commands {
         #[arg(long)]
         dashboard_dir: Option<PathBuf>,
     },
+    /// Run MCP stdio server (user-only approvals; never accepts an `approved` argument)
+    Mcp,
+    /// Run local deterministic safety & index benchmark (writes .master-agent/benchmarks.json)
+    Bench,
+    /// Read-only Flutter device & analyzer helpers
+    Device {
+        #[command(subcommand)]
+        action: DeviceCommands,
+    },
     /// Build/sync the persistent tree-sitter + SQLite symbol index (Dart, Kotlin, Rust, TS, JS, Python)
     Index {
         /// Keep watching for file changes until Ctrl+C
@@ -122,6 +131,14 @@ pub enum Commands {
     Rollback {
         id: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum DeviceCommands {
+    /// List connected Flutter devices
+    List,
+    /// Run `flutter analyze` inside project root
+    Analyze,
 }
 
 #[derive(Subcommand)]

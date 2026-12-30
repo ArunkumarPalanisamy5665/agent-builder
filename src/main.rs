@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use master_agent::agent::agent_loop::{AgentConfig, AgentSession};
-use master_agent::cli::{AuthCommands, Cli, Commands};
+use master_agent::cli::{AuthCommands, Cli, Commands, DeviceCommands};
 use master_agent::config::{state_dir, AppConfig};
 use master_agent::index::{start_watcher, SymbolIndex};
 use master_agent::providers::discovery::discover_models;
@@ -200,6 +200,35 @@ async fn main() -> Result<()> {
                     .await?;
             println!("{}", format_orchestrator_summary(&res));
         }
+        Commands::Mcp => {
+            master_agent::mcp::run_stdio_server(&root)?;
+        }
+        Commands::Bench => {
+            let report = master_agent::bench::run_local_bench(&root)?;
+            println!(
+                "Bench complete: {}/{} passed (saved to .master-agent/benchmarks.json)",
+                report.passed, report.total
+            );
+            for c in report.checks {
+                println!(
+                    "  [{}] {:<32} ({} ms) {}",
+                    if c.passed { "PASS" } else { "FAIL" },
+                    c.name,
+                    c.elapsed_ms,
+                    c.detail
+                );
+            }
+        }
+        Commands::Device { action } => match action {
+            DeviceCommands::List => {
+                let out = master_agent::tools::device::flutter_devices(&root).await?;
+                println!("{}", out);
+            }
+            DeviceCommands::Analyze => {
+                let out = master_agent::tools::device::flutter_analyze(&root).await?;
+                println!("{}", out);
+            }
+        },
         Commands::Index { watch } => {
             let mut idx = SymbolIndex::open(&root)?;
             let report = idx.sync()?;

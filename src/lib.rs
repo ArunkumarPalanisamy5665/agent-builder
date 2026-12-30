@@ -1,7 +1,9 @@
 pub mod agent;
+pub mod bench;
 pub mod cli;
 pub mod config;
 pub mod index;
+pub mod mcp;
 pub mod orchestrator;
 pub mod providers;
 pub mod secrets;
