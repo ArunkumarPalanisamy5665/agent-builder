@@ -384,3 +384,55 @@ async fn ide_endpoints_enforce_auth_and_path_confinement() {
     assert_eq!(created.status(), StatusCode::OK);
     assert!(state.current_root().join("new_note.md").exists());
 }
+
+#[tokio::test]
+async fn sessions_endpoints_persist_delete_and_require_auth() {
+    let token = "secret-sess-token";
+    let (port, _) = spawn_test_server(token).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    // Unauth -> 401
+    let unauth = client.get(format!("{}/api/sessions", base)).send().await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Create session
+    let saved = client
+        .post(format!("{}/api/sessions", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .json(&json!({
+            "id": "s1",
+            "title": "Fix auth bug",
+            "turns": [{ "id": "m1", "kind": "user", "text": "Fix login" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+
+    // List session
+    let list = client
+        .get(format!("{}/api/sessions", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let body: serde_json::Value = list.json().await.unwrap();
+    assert_eq!(body["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(body["sessions"][0]["title"], "Fix auth bug");
+
+    // Delete session
+    let del = client
+        .delete(format!("{}/api/sessions?id=s1", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    let dbody: serde_json::Value = del.json().await.unwrap();
+    assert!(dbody["sessions"].as_array().unwrap().is_empty());
+}

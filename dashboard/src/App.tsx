@@ -71,6 +71,52 @@ interface OpenTab {
   savedContent?: string;
 }
 
+interface SavedSession {
+  id: string;
+  title: string;
+  updatedAt: string;
+  turns: ChatItem[];
+}
+
+const SLASH_COMMANDS = [
+  { cmd: '/mode plan', desc: 'Switch to read-only Plan mode' },
+  { cmd: '/mode ask', desc: 'Switch to Ask mode (confirm edits/commands)' },
+  { cmd: '/mode auto', desc: 'Switch to Auto mode (still asks on dangerous cmds)' },
+  { cmd: '/clear', desc: 'Start a fresh chat conversation' },
+  { cmd: '/rollback', desc: 'Rollback the latest snapshot' },
+  { cmd: '/snapshots', desc: 'Open Snapshots sidebar' },
+  { cmd: '/help', desc: 'Show available slash commands' },
+];
+
+function AssistantMessage({ text }: { text: string }) {
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return (
+    <div className="chat-assistant">
+      {parts.map((part, i) => {
+        if (part.startsWith('```') && part.endsWith('```')) {
+          const inner = part.slice(3, -3);
+          const nl = inner.indexOf('\n');
+          const lang = nl >= 0 ? inner.slice(0, nl).trim() || 'code' : 'code';
+          const code = nl >= 0 ? inner.slice(nl + 1) : inner;
+          return (
+            <div key={i} className="code-block">
+              <div className="code-block-hdr">
+                <span>{lang}</span>
+                <button className="btn-sm" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => navigator.clipboard?.writeText(code)}>Copy</button>
+              </div>
+              <pre>{code}</pre>
+            </div>
+          );
+        }
+        return <span key={i}>{part}</span>;
+      })}
+      <div className="msg-copy-row">
+        <button className="icon-btn" style={{ fontSize: 10.5 }} onClick={() => navigator.clipboard?.writeText(text)}>Copy reply</button>
+      </div>
+    </div>
+  );
+}
+
 interface StatusPayload {
   project_root: string;
   mode: Mode;
@@ -181,6 +227,10 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<Mode>('ask');
   const [selectedModel, setSelectedModel] = useState('');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sessions, setSessions] = useState<SavedSession[]>([]);
+  const [sessionId, setSessionId] = useState<string>(() => crypto.randomUUID().slice(0, 10));
+  const [sessionSearch, setSessionSearch] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
 
   const authHeaders = useMemo(
@@ -330,10 +380,11 @@ export default function App() {
       setMode(data.mode);
       setRunning(data.running);
 
-      const [sRes, hRes, pRes] = await Promise.all([
+      const [sRes, hRes, pRes, sessRes] = await Promise.all([
         fetch('/api/snapshots', { headers: { Authorization: `Bearer ${tok}` } }),
         fetch('/api/history', { headers: { Authorization: `Bearer ${tok}` } }),
         fetch('/api/projects', { headers: { Authorization: `Bearer ${tok}` } }),
+        fetch('/api/sessions', { headers: { Authorization: `Bearer ${tok}` } }),
       ]);
       if (sRes.ok) setSnapshots((await sRes.json()).snapshots || []);
       if (hRes.ok) {
@@ -343,6 +394,7 @@ export default function App() {
         }
       }
       if (pRes.ok) setProjects((await pRes.json()).projects || []);
+      if (sessRes.ok) setSessions((await sessRes.json()).sessions || []);
       await loadWorkspace(tok, autoOpen);
     } catch {
       setAuthError('Cannot reach master-agent backend on 127.0.0.1.');
@@ -409,6 +461,57 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [items, approval]);
 
+  // Auto-save active session when user/assistant messages exist.
+  useEffect(() => {
+    if (!token || items.length === 0 || running) return;
+    const firstUser = items.find((i) => i.kind === 'user');
+    if (!firstUser) return;
+    const title = firstUser.text.slice(0, 60);
+    const timer = setTimeout(async () => {
+      const res = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: sessionId, title, turns: items.slice(-60) }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.sessions)) setSessions(data.sessions);
+      }
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [items, running, sessionId, token]);
+
+  const startNewSession = async () => {
+    await fetch('/api/clear', { method: 'POST', headers: authHeaders });
+    setSessionId(crypto.randomUUID().slice(0, 10));
+    setItems([]);
+    setSubtasks([]);
+    setDrawerOpen(false);
+  };
+
+  const loadSession = (s: SavedSession) => {
+    setSessionId(s.id);
+    setItems(s.turns || []);
+    setDrawerOpen(false);
+  };
+
+  const deleteSession = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const res = await fetch(`/api/sessions?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      setSessions((await res.json()).sessions || []);
+    }
+  };
+
+  const slashSuggestions = useMemo(() => {
+    if (!prompt.startsWith('/')) return [];
+    const q = prompt.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().startsWith(q));
+  }, [prompt]);
+
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
   const isDirty = activeTab?.kind === 'file' && activeTab.savedContent !== undefined && activeTab.content !== activeTab.savedContent;
 
@@ -437,6 +540,45 @@ export default function App() {
     e?.preventDefault();
     const raw = (overrideText ?? prompt).trim();
     if (!raw || running) return;
+
+    // Handle local slash commands right inside the composer.
+    if (raw.startsWith('/')) {
+      setPrompt('');
+      if (raw === '/mode plan') {
+        await switchMode('plan');
+        setItems((p) => [...p, { id: crypto.randomUUID(), kind: 'tool', title: 'mode', text: 'Switched to PLAN mode (read-only).' }]);
+        return;
+      }
+      if (raw === '/mode ask') {
+        await switchMode('ask');
+        setItems((p) => [...p, { id: crypto.randomUUID(), kind: 'tool', title: 'mode', text: 'Switched to ASK mode.' }]);
+        return;
+      }
+      if (raw === '/mode auto') {
+        await switchMode('auto');
+        setItems((p) => [...p, { id: crypto.randomUUID(), kind: 'tool', title: 'mode', text: 'Switched to AUTO mode (still asks on delete, push, install, network, outside-root).' }]);
+        return;
+      }
+      if (raw === '/clear') {
+        await startNewSession();
+        return;
+      }
+      if (raw === '/rollback') {
+        await rollback();
+        return;
+      }
+      if (raw === '/snapshots') {
+        setActivePanel('snapshots');
+        setSidebarOpen(true);
+        return;
+      }
+      if (raw === '/help') {
+        const list = SLASH_COMMANDS.map((c) => `${c.cmd} — ${c.desc}`).join('\n');
+        setItems((p) => [...p, { id: crypto.randomUUID(), kind: 'assistant', text: `Available commands:\n\n\`\`\`text\n${list}\n\`\`\`` }]);
+        return;
+      }
+    }
+
     const chipPrefix = contextChips.length ? `${contextChips.map((c) => `@${c}`).join(' ')} ` : '';
     const p = `${chipPrefix}${raw}`.trim();
     setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'user', text: p }]);
@@ -800,10 +942,45 @@ export default function App() {
         <>
           <div className="resizer" onMouseDown={(e) => startResize('right', e)} />
           <section className="agent-pane" style={{ width: chatWidth }}>
+        {drawerOpen && (
+          <div className="conv-drawer">
+            <div className="conv-head">
+              <span>Conversations ({sessions.length})</span>
+              <button className="icon-btn" onClick={() => setDrawerOpen(false)}>✕</button>
+            </div>
+            <button className="btn-sm btn-primary" onClick={startNewSession}>＋ New Conversation</button>
+            <input
+              className="input-sm"
+              placeholder="Search conversations..."
+              value={sessionSearch}
+              onChange={(e) => setSessionSearch(e.target.value)}
+            />
+            <div className="conv-list">
+              {sessions
+                .filter((s) => s.title.toLowerCase().includes(sessionSearch.toLowerCase()))
+                .map((s) => (
+                  <div
+                    key={s.id}
+                    className={`conv-item ${s.id === sessionId ? 'active' : ''}`}
+                    onClick={() => loadSession(s)}
+                  >
+                    <span className="tree-label">{s.title}</span>
+                    <button className="tab-close" onClick={(e) => deleteSession(s.id, e)}>×</button>
+                  </div>
+                ))}
+              {sessions.length === 0 && (
+                <div style={{ fontSize: 12, color: 'var(--muted)', padding: 6 }}>No saved chats yet.</div>
+              )}
+            </div>
+          </div>
+        )}
         <div className="agent-hdr">
-          <span className="agent-title">{status.project_root.split('/').pop()} — Agent</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <button className="icon-btn" title="Conversations" onClick={() => setDrawerOpen(true)}>☰</button>
+            <span className="agent-title">{status.project_root.split('/').pop()} — Agent</span>
+          </div>
           <div className="agent-actions">
-            <button className="icon-btn" title="Clear / New Chat" onClick={clearHistory} disabled={running}>＋</button>
+            <button className="icon-btn" title="New Conversation" onClick={startNewSession} disabled={running}>＋</button>
             <button className="icon-btn" title="Models & Usage" onClick={() => togglePanel('models')}>⋯</button>
           </div>
         </div>
@@ -826,7 +1003,7 @@ export default function App() {
             if (item.kind === 'user') return <div key={item.id} className="chat-user">{item.text}</div>;
             if (item.kind === 'error') return <div key={item.id} className="chat-error">{item.text}</div>;
             if (item.kind === 'tool') return <ToolCard key={item.id} title={item.title || 'tool'} text={item.text} />;
-            return <div key={item.id} className="chat-assistant">{item.text}</div>;
+            return <AssistantMessage key={item.id} text={item.text} />;
           })}
           <div ref={endRef} />
         </div>
@@ -854,6 +1031,15 @@ export default function App() {
         )}
 
         <form className="composer-wrap" onSubmit={sendChat}>
+          {slashSuggestions.length > 0 && atSuggestions.length === 0 && (
+            <div className="slash-hint">
+              {slashSuggestions.map((sc) => (
+                <div key={sc.cmd} className="pop-item" onClick={() => setPrompt(sc.cmd)}>
+                  <strong>{sc.cmd}</strong> <span style={{ color: 'var(--muted)' }}>— {sc.desc}</span>
+                </div>
+              ))}
+            </div>
+          )}
           {atSuggestions.length > 0 && (
             <div className="file-popover">
               {atSuggestions.map((f) => (

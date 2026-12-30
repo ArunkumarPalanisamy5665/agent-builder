@@ -253,6 +253,22 @@ struct CreateFsRequest {
     kind: String,
 }
 
+#[derive(Deserialize)]
+struct SaveSessionRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    turns: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct SessionIdQuery {
+    #[serde(default)]
+    id: String,
+}
+
 fn guard(
     state: &AppState,
     headers: &HeaderMap,
@@ -777,6 +793,82 @@ async fn api_clear_history(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
+fn sessions_file(root: &Path) -> PathBuf {
+    state_dir(root).join("ui-sessions.json")
+}
+
+fn read_sessions_from_disk(root: &Path) -> Vec<Value> {
+    std::fs::read_to_string(sessions_file(root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_sessions_to_disk(root: &Path, list: &[Value]) {
+    let _ = ensure_state_dir(root);
+    let capped: Vec<&Value> = list.iter().take(30).collect();
+    if let Ok(s) = serde_json::to_string_pretty(&capped) {
+        let _ = std::fs::write(sessions_file(root), s);
+    }
+}
+
+async fn api_list_sessions(State(state): State<Arc<AppState>>) -> Response {
+    let root = state.current_root();
+    Json(json!({ "sessions": read_sessions_from_disk(&root) })).into_response()
+}
+
+async fn api_save_session(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SaveSessionRequest>,
+) -> Response {
+    let root = state.current_root();
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..10].to_string());
+    let title: String = body
+        .title
+        .unwrap_or_else(|| "Untitled chat".into())
+        .chars()
+        .take(80)
+        .collect();
+    let turns: Vec<Value> = if body.turns.len() > 60 {
+        body.turns[body.turns.len() - 60..].to_vec()
+    } else {
+        body.turns
+    };
+
+    let mut list: Vec<Value> = read_sessions_from_disk(&root)
+        .into_iter()
+        .filter(|s| s.get("id").and_then(|v| v.as_str()) != Some(&id))
+        .collect();
+    list.insert(
+        0,
+        json!({
+            "id": id,
+            "title": title,
+            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "turns": turns
+        }),
+    );
+    write_sessions_to_disk(&root, &list);
+    Json(json!({ "ok": true, "id": id, "sessions": list.iter().take(30).cloned().collect::<Vec<_>>() }))
+        .into_response()
+}
+
+async fn api_delete_session(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SessionIdQuery>,
+) -> Response {
+    let root = state.current_root();
+    let list: Vec<Value> = read_sessions_from_disk(&root)
+        .into_iter()
+        .filter(|s| s.get("id").and_then(|v| v.as_str()) != Some(q.id.as_str()))
+        .collect();
+    write_sessions_to_disk(&root, &list);
+    Json(json!({ "ok": true, "sessions": list })).into_response()
+}
+
 fn is_project_dir(path: &Path) -> bool {
     ["pubspec.yaml", "package.json", "Cargo.toml", ".git"]
         .iter()
@@ -1235,10 +1327,37 @@ async fn run_live_turn(
     };
 
     let has_idx = state.current_symbol_index().is_some();
-    let mut messages = vec![
-        ChatMessage::system(system_prompt(&root, mode, has_idx)),
-        ChatMessage::user(prompt),
-    ];
+    let mut messages = vec![ChatMessage::system(system_prompt(&root, mode, has_idx))];
+    // Include recent user/assistant turns from persistent history for real multi-turn chat!
+    {
+        let hist = state.history.lock().await;
+        let recent_start = hist.len().saturating_sub(12);
+        for item in &hist[recent_start..] {
+            let role = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            if role == "user" {
+                messages.push(ChatMessage::user(text));
+            } else if role == "assistant" {
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: Some(text.to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+        }
+    }
+    let last_is_same_user = messages
+        .last()
+        .map(|m| m.role == "user" && m.content.as_deref() == Some(prompt.as_str()))
+        .unwrap_or(false);
+    if !last_is_same_user {
+        messages.push(ChatMessage::user(prompt));
+    }
     let tools = tool_definitions(has_idx);
 
     for step in 1..=state.cfg.max_agent_steps {
@@ -1553,6 +1672,7 @@ pub fn build_app(state: Arc<AppState>, dashboard_dist: Option<&Path>) -> Router 
         .route("/api/rollback", post(api_rollback))
         .route("/api/history", get(api_history))
         .route("/api/clear", post(api_clear_history))
+        .route("/api/sessions", get(api_list_sessions).post(api_save_session).delete(api_delete_session))
         .route("/api/projects", get(api_list_projects))
         .route("/api/project", post(api_select_project))
         .route("/api/tree", get(api_tree))
