@@ -83,6 +83,20 @@ pub enum Commands {
         #[arg(long)]
         watch: bool,
     },
+    /// Run a validated multi-agent plan across isolated Git worktrees (default max_parallel=1)
+    Orchestrate {
+        /// Path to an ExecutionPlan JSON file
+        #[arg(long)]
+        plan_file: PathBuf,
+        #[arg(long, value_enum, default_value_t = AgentMode::Ask)]
+        mode: AgentMode,
+        /// Max concurrent worktree sub-agents (default 1 for free-tier rate limits)
+        #[arg(long, default_value_t = 1)]
+        max_parallel: usize,
+        /// Full test command run after each merge into integration branch
+        #[arg(long)]
+        test_cmd: Option<String>,
+    },
     /// Manage API keys securely (macOS Keychain primary, 0600 .env fallback)
     Auth {
         #[command(subcommand)]

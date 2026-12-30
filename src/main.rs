@@ -23,6 +23,32 @@ fn parse_category(s: &str) -> RouteCategory {
     }
 }
 
+fn format_orchestrator_summary(res: &master_agent::orchestrator::OrchestratorResult) -> String {
+    if res.fallback_to_single {
+        return "Plan has <= 1 subtask; falling back to single-agent mode.".into();
+    }
+    let mut out = format!(
+        "Run {} | user_branch={} | merged_to_user_branch={}",
+        res.run_id, res.user_branch, res.merged_to_user_branch
+    );
+    if let Some(ref reason) = res.stopped_reason {
+        out.push_str(&format!("\nSTOPPED: {}", reason));
+    }
+    for o in &res.task_outcomes {
+        out.push_str(&format!(
+            "\n  - {} [{:?}] merged={} cleaned={} {}",
+            o.id, o.status, o.merged_to_integration, o.cleaned_up, o.detail
+        ));
+    }
+    if let Some(ref int_wt) = res.integration_worktree {
+        out.push_str(&format!(
+            "\nPreserved integration worktree: {}",
+            int_wt.display()
+        ));
+    }
+    out
+}
+
 fn open_and_sync_index(root: &std::path::Path) -> Result<Arc<Mutex<SymbolIndex>>> {
     let mut idx = SymbolIndex::open(root)?;
     let _ = idx.sync()?;
@@ -60,6 +86,48 @@ async fn main() -> Result<()> {
                 }
             });
             master_agent::server::serve(root, cfg, port, token, mock, sym_idx, dist).await?;
+        }
+        Commands::Orchestrate {
+            plan_file,
+            mode,
+            max_parallel,
+            test_cmd,
+        } => {
+            let raw = std::fs::read_to_string(&plan_file)?;
+            let plan = master_agent::orchestrator::parse_and_validate_plan(&raw)?;
+            let ocfg = master_agent::orchestrator::OrchestratorConfig {
+                max_parallel,
+                mode,
+                full_test_cmd: test_cmd,
+            };
+            let approve: master_agent::orchestrator::runner::ApprovalFn =
+                std::sync::Arc::new(|kind, reason| {
+                    Box::pin(async move {
+                        eprint!("\n[APPROVAL REQUIRED ({:?})] {} [y/N]: ", kind, reason);
+                        let _ = io::stderr().flush();
+                        let mut input = String::new();
+                        if io::stdin().read_line(&mut input).is_err() {
+                            return false;
+                        }
+                        matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
+                    })
+                });
+            let exec: master_agent::orchestrator::runner::SubAgentFn =
+                std::sync::Arc::new(|task, wt_path, mode| {
+                    Box::pin(async move {
+                        Ok(format!(
+                            "Subtask `{}` ({}) executed in {} (mode={:?})",
+                            task.id,
+                            task.title,
+                            wt_path.display(),
+                            mode
+                        ))
+                    })
+                });
+            let res =
+                master_agent::orchestrator::run_orchestrated(&root, &plan, &ocfg, exec, approve)
+                    .await?;
+            println!("{}", format_orchestrator_summary(&res));
         }
         Commands::Index { watch } => {
             let mut idx = SymbolIndex::open(&root)?;
