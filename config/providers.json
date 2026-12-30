@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "discoveryCacheTtlSeconds": 21600,
+  "strictFreeOnly": true,
+  "requestTimeoutSeconds": 60,
+  "maxRetriesPerModel": 1,
+  "defaultCooldownSeconds": 60,
+  "quotaExhaustedCooldownSeconds": 3600,
+  "maxAgentSteps": 25,
+  "providers": [
+    {
+      "id": "openrouter",
+      "name": "OpenRouter (Verified Free Pricing)",
+      "enabled": true,
+      "optional": false,
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "modelsUrl": "https://openrouter.ai/api/v1/models",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "keychainService": "master-agent.openrouter",
+      "pricingVerification": {
+        "mode": "api_pricing",
+        "notes": "Requires explicit pricing.prompt == 0 and pricing.completion == 0 (and pricing.request == 0 if present). Models with missing, non-numeric, or >0 price are blocked."
+      },
+      "defaultHeaders": {
+        "HTTP-Referer": "https://github.com/local/master-agent",
+        "X-Title": "master-agent"
+      },
+      "preferredFamilies": [
+        "qwen",
+        "deepseek",
+        "llama",
+        "mistral",
+        "devstral",
+        "gemma",
+        "nemotron",
+        "glm"
+      ],
+      "blockedModelPatterns": [
+        "audio",
+        "tts",
+        "whisper",
+        "embed",
+        "rerank",
+        "moderation",
+        "guard",
+        "image",
+        "diffusion",
+        "flux"
+      ]
+    },
+    {
+      "id": "google",
+      "name": "Google AI Studio (Gemini Free Tier)",
+      "enabled": true,
+      "optional": false,
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/models",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "keychainService": "master-agent.google",
+      "pricingVerification": {
+        "mode": "verified_allowlist",
+        "verifiedFreeModels": [],
+        "notes": "Google's /models endpoint does not return per-token price fields. Until you verify specific free-tier model IDs and add them to verifiedFreeModels, all models from this provider are blocked as unknown price."
+      },
+      "defaultHeaders": {},
+      "preferredFamilies": ["gemini-2.5-flash", "gemini-2.0-flash", "gemma"],
+      "blockedModelPatterns": ["embed", "imagen", "veo", "aqa", "tts", "audio", "live", "ultra"]
+    },
+    {
+      "id": "groq",
+      "name": "Groq (LPU Free Tier)",
+      "enabled": true,
+      "optional": false,
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "modelsUrl": "https://api.groq.com/openai/v1/models",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "keychainService": "master-agent.groq",
+      "pricingVerification": {
+        "mode": "verified_allowlist",
+        "verifiedFreeModels": [],
+        "notes": "Groq's /models endpoint does not return per-token price fields. Add explicitly verified free-tier model IDs to verifiedFreeModels before enabling."
+      },
+      "defaultHeaders": {},
+      "preferredFamilies": ["qwen", "llama", "deepseek"],
+      "blockedModelPatterns": ["whisper", "playai", "tts", "guard", "embed"]
+    },
+    {
+      "id": "nvidia",
+      "name": "NVIDIA NIM (build.nvidia.com)",
+      "enabled": true,
+      "optional": false,
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "modelsUrl": "https://integrate.api.nvidia.com/v1/models",
+      "apiKeyEnv": "NVIDIA_API_KEY",
+      "keychainService": "master-agent.nvidia",
+      "pricingVerification": {
+        "mode": "verified_allowlist",
+        "verifiedFreeModels": [],
+        "notes": "NVIDIA's /models endpoint does not return per-token price fields. Verify each model's free credit/endpoint status on build.nvidia.com and add its exact ID to verifiedFreeModels."
+      },
+      "defaultHeaders": {},
+      "preferredFamilies": ["kimi", "nemotron", "qwen", "llama", "deepseek"],
+      "blockedModelPatterns": ["embed", "rerank", "flux", "stable-diffusion", "guard"]
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama (Local Optional — Off by Default)",
+      "enabled": false,
+      "optional": true,
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "modelsUrl": "http://127.0.0.1:11434/v1/models",
+      "apiKeyEnv": "NONE",
+      "keychainService": "master-agent.ollama",
+      "pricingVerification": {
+        "mode": "local_free",
+        "verifiedFreeModels": [],
+        "notes": "Optional local inference. Disabled by default; set enabled: true only if you explicitly want local Ollama fallback."
+      },
+      "defaultHeaders": {},
+      "preferredFamilies": ["qwen2.5-coder", "qwen3"],
+      "blockedModelPatterns": ["embed"]
+    }
+  ],
+  "routing": {
+    "FAST": {
+      "providerPriority": ["groq", "openrouter", "google", "nvidia", "ollama"],
+      "minContextTokens": 16000,
+      "requireTools": false
+    },
+    "CODE": {
+      "providerPriority": ["openrouter", "groq", "google", "nvidia", "ollama"],
+      "minContextTokens": 32000,
+      "requireTools": true
+    },
+    "REASONING": {
+      "providerPriority": ["openrouter", "nvidia", "google", "groq", "ollama"],
+      "minContextTokens": 32000,
+      "requireTools": true
+    },
+    "LARGE_CONTEXT": {
+      "providerPriority": ["google", "openrouter", "nvidia", "groq", "ollama"],
+      "minContextTokens": 128000,
+      "requireTools": false
+    }
+  }
+}

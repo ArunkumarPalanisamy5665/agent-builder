@@ -1,0 +1,313 @@
+use anyhow::Result;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+use crate::config::{AppConfig, ProviderConfig};
+use crate::providers::types::{
+    ChatMessage, DiscoveredModel, RouteCategory, StreamResponse, ToolCall, ToolCallFunction,
+    ToolDefinition,
+};
+use crate::secrets::get_api_key;
+
+#[derive(Debug, Error)]
+pub enum RouterError {
+    #[error("No verified free-tier models are currently available for category {0}. Paid and unknown-price models are strictly blocked. Set OPENROUTER_API_KEY (or verify allowlist models) and run `master-agent models --refresh`.")]
+    NoFreeModelAvailable(String),
+    #[error("All verified free-tier models failed or are on cooldown: {0}")]
+    FreeQuotaExhausted(String),
+}
+
+pub struct ModelRouter {
+    cfg: AppConfig,
+    client: reqwest::Client,
+    models: Vec<DiscoveredModel>,
+    cooldowns: HashMap<String, Instant>,
+}
+
+impl ModelRouter {
+    pub fn new(cfg: AppConfig, models: Vec<DiscoveredModel>) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.request_timeout_seconds))
+            .build()?;
+        Ok(Self {
+            cfg,
+            client,
+            models,
+            cooldowns: HashMap::new(),
+        })
+    }
+
+    pub fn candidates_for(&self, category: RouteCategory) -> Vec<DiscoveredModel> {
+        let rule = self.cfg.routing.get(category.as_key());
+        let mut eligible: Vec<DiscoveredModel> = self
+            .models
+            .iter()
+            .filter(|m| m.free_status.is_allowed_in_strict_free())
+            .filter(|m| {
+                let key = format!("{}:{}", m.provider_id, m.model_id);
+                self.cooldowns
+                    .get(&key)
+                    .map(|until| Instant::now() >= *until)
+                    .unwrap_or(true)
+            })
+            .filter(|m| match rule {
+                Some(r) => {
+                    (!r.require_tools || m.supports_tools)
+                        && m.context_length >= r.min_context_tokens
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+
+        // If min_context filter was too strict, relax only context length while keeping strict free + tools.
+        if eligible.is_empty() {
+            eligible = self
+                .models
+                .iter()
+                .filter(|m| m.free_status.is_allowed_in_strict_free())
+                .filter(|m| {
+                    let key = format!("{}:{}", m.provider_id, m.model_id);
+                    self.cooldowns
+                        .get(&key)
+                        .map(|until| Instant::now() >= *until)
+                        .unwrap_or(true)
+                })
+                .filter(|m| rule.map(|r| !r.require_tools || m.supports_tools).unwrap_or(true))
+                .cloned()
+                .collect();
+        }
+
+        eligible.sort_by_key(|m| {
+            let prov_rank = rule
+                .and_then(|r| r.provider_priority.iter().position(|p| p == &m.provider_id))
+                .unwrap_or(99);
+            let fam_rank = self
+                .cfg
+                .provider(&m.provider_id)
+                .and_then(|p| {
+                    let lower = m.model_id.to_lowercase();
+                    p.preferred_families
+                        .iter()
+                        .position(|f| lower.contains(&f.to_lowercase()))
+                })
+                .unwrap_or(99);
+            (prov_rank, fam_rank)
+        });
+
+        eligible
+    }
+
+    pub async fn chat_stream<F>(
+        &mut self,
+        category: RouteCategory,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        override_model: Option<&str>,
+        mut on_text_delta: F,
+    ) -> Result<StreamResponse>
+    where
+        F: FnMut(&str),
+    {
+        let mut candidates = self.candidates_for(category);
+        if let Some(requested) = override_model {
+            let exact: Vec<DiscoveredModel> = self
+                .models
+                .iter()
+                .filter(|m| {
+                    m.free_status.is_allowed_in_strict_free()
+                        && (m.model_id == requested
+                            || format!("{}:{}", m.provider_id, m.model_id) == requested)
+                })
+                .cloned()
+                .collect();
+            if exact.is_empty() {
+                anyhow::bail!(
+                    "Requested model '{}' is NOT a verified free-tier model (missing, disabled, or unknown price). Strictly blocked.",
+                    requested
+                );
+            }
+            candidates = exact;
+        }
+
+        if candidates.is_empty() {
+            return Err(RouterError::NoFreeModelAvailable(category.as_key().to_string()).into());
+        }
+
+        let mut errors = Vec::new();
+        for model in candidates {
+            let Some(provider) = self.cfg.provider(&model.provider_id).cloned() else {
+                continue;
+            };
+            let Some(api_key) = get_api_key(&provider.api_key_env, &provider.keychain_service) else {
+                errors.push(format!("{}:{}: missing API key", provider.id, model.model_id));
+                continue;
+            };
+
+            let attempts = self.cfg.max_retries_per_model + 1;
+            for attempt in 0..attempts {
+                match self
+                    .stream_once(&provider, &api_key, &model.model_id, messages, tools, &mut on_text_delta)
+                    .await
+                {
+                    Ok(resp) => return Ok(resp),
+                    Err((status_opt, msg)) => {
+                        let key = format!("{}:{}", provider.id, model.model_id);
+                        if status_opt == Some(429) {
+                            let cd = Duration::from_secs(self.cfg.quota_exhausted_cooldown_seconds.min(600));
+                            self.cooldowns.insert(key, Instant::now() + cd);
+                            errors.push(format!("{}:{} -> 429 rate-limited ({})", provider.id, model.model_id, msg));
+                            break;
+                        }
+                        if attempt + 1 >= attempts {
+                            let cd = Duration::from_secs(self.cfg.default_cooldown_seconds);
+                            self.cooldowns.insert(key, Instant::now() + cd);
+                            errors.push(format!("{}:{} -> {}", provider.id, model.model_id, msg));
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(RouterError::FreeQuotaExhausted(errors.join(" | ")).into())
+    }
+
+    async fn stream_once<F>(
+        &self,
+        provider: &ProviderConfig,
+        api_key: &str,
+        model_id: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        on_text_delta: &mut F,
+    ) -> std::result::Result<StreamResponse, (Option<u16>, String)>
+    where
+        F: FnMut(&str),
+    {
+        let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
+        let mut payload = json!({
+            "model": model_id,
+            "messages": messages,
+            "stream": true,
+            "temperature": 0.2
+        });
+        if !tools.is_empty() {
+            payload["tools"] = serde_json::to_value(tools).map_err(|e| (None, e.to_string()))?;
+            payload["tool_choice"] = json!("auto");
+        }
+
+        let mut req = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .json(&payload);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+        for (k, v) in &provider.default_headers {
+            req = req.header(k, v);
+        }
+
+        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err((Some(status), format!("HTTP {}: {}", status, text.chars().take(240).collect::<String>())));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut full_content = String::new();
+        let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| (None, e.to_string()))?;
+            let text = String::from_utf8_lossy(&bytes);
+            buffer.push_str(&text);
+
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].trim_end_matches('\r').to_string();
+                buffer.drain(..=pos);
+
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                let Some(delta) = val
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("delta"))
+                else {
+                    continue;
+                };
+
+                if let Some(piece) = delta.get("content").and_then(|c| c.as_str()) {
+                    if !piece.is_empty() {
+                        full_content.push_str(piece);
+                        on_text_delta(piece);
+                    }
+                }
+
+                if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                    for tc in calls {
+                        let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        let entry = tool_acc
+                            .entry(idx)
+                            .or_insert_with(|| (String::new(), String::new(), String::new()));
+                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                            entry.0 = id.to_string();
+                        }
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                entry.1.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                entry.2.push_str(args);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
+        indices.sort();
+        let tool_calls = indices
+            .into_iter()
+            .filter_map(|i| {
+                let (id, name, arguments) = tool_acc.remove(&i)?;
+                if name.is_empty() {
+                    return None;
+                }
+                Some(ToolCall {
+                    id: if id.is_empty() {
+                        format!("call_{}", i)
+                    } else {
+                        id
+                    },
+                    kind: "function".into(),
+                    function: ToolCallFunction { name, arguments },
+                })
+            })
+            .collect();
+
+        Ok(StreamResponse {
+            provider_id: provider.id.clone(),
+            model_id: model_id.to_string(),
+            content: full_content,
+            tool_calls,
+        })
+    }
+}

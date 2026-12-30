@@ -1,0 +1,202 @@
+use anyhow::Result;
+use clap::Parser;
+use std::io::{self, Write};
+
+use master_agent::agent::agent_loop::AgentSession;
+use master_agent::cli::{AuthCommands, Cli, Commands};
+use master_agent::config::AppConfig;
+use master_agent::providers::discovery::discover_models;
+use master_agent::providers::router::ModelRouter;
+use master_agent::providers::types::RouteCategory;
+use master_agent::secrets;
+use master_agent::security::AgentMode;
+use master_agent::storage::snapshots::SnapshotStore;
+
+fn parse_category(s: &str) -> RouteCategory {
+    match s.to_uppercase().as_str() {
+        "FAST" => RouteCategory::Fast,
+        "REASONING" => RouteCategory::Reasoning,
+        "LARGE_CONTEXT" => RouteCategory::LargeContext,
+        _ => RouteCategory::Code,
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg = AppConfig::load(cli.config.as_deref())?;
+    let root = cli.root.canonicalize().unwrap_or(cli.root);
+
+    match cli.command {
+        Commands::Auth { action } => match action {
+            AuthCommands::Set { provider, key } => {
+                let p = cfg
+                    .provider(&provider)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown provider `{}`", provider))?;
+                let secret = match key {
+                    Some(k) => k,
+                    None => {
+                        eprint!("Enter API key for {} ({}): ", p.id, p.api_key_env);
+                        io::stderr().flush()?;
+                        let mut buf = String::new();
+                        io::stdin().read_line(&mut buf)?;
+                        buf.trim().to_string()
+                    }
+                };
+                let where_saved = secrets::set_api_key(&p.api_key_env, &p.keychain_service, &secret)?;
+                println!("Saved {} key to {}.", p.id, where_saved);
+            }
+            AuthCommands::Status => {
+                for p in &cfg.providers {
+                    let status = if !p.enabled {
+                        "disabled (off by default)".to_string()
+                    } else if secrets::get_api_key(&p.api_key_env, &p.keychain_service).is_some() {
+                        "configured".to_string()
+                    } else {
+                        format!("missing ({})", p.api_key_env)
+                    };
+                    println!("{:<12} | {:<26} | {:?}", p.id, status, p.pricing_verification.mode);
+                }
+            }
+            AuthCommands::Delete { provider } => {
+                let p = cfg
+                    .provider(&provider)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown provider `{}`", provider))?;
+                secrets::delete_api_key(&p.api_key_env, &p.keychain_service)?;
+                println!("Removed key for {}.", p.id);
+            }
+        },
+        Commands::Models { refresh } => {
+            let (models, reports) = discover_models(&root, &cfg, refresh).await?;
+            if !reports.is_empty() {
+                println!("Discovery summary:");
+                for r in reports {
+                    match r.skipped_reason {
+                        Some(reason) => println!("  - {:<12}: skipped ({})", r.provider_id, reason),
+                        None => println!(
+                            "  - {:<12}: seen={}, allowed_free={}, blocked_unknown_or_paid={}",
+                            r.provider_id, r.total_seen, r.allowed_free, r.blocked_unknown_or_paid
+                        ),
+                    }
+                }
+                println!();
+            }
+            if models.is_empty() {
+                println!("No verified free-tier models available.");
+            } else {
+                println!("Verified free-tier models ({}):", models.len());
+                for m in models {
+                    println!(
+                        "  - {:<10} {:<42} ctx={:<7} tools={:<5} ({:?})",
+                        m.provider_id, m.model_id, m.context_length, m.supports_tools, m.free_status
+                    );
+                }
+            }
+        }
+        Commands::Snapshots => {
+            let store = SnapshotStore::new(&root);
+            let list = store.list()?;
+            if list.is_empty() {
+                println!("No snapshots yet.");
+            } else {
+                for s in list {
+                    println!(
+                        "{}  {}  existed={}  {}",
+                        &s.id[..8],
+                        s.created_at.format("%Y-%m-%d %H:%M:%S"),
+                        s.existed_before,
+                        s.target_path.display()
+                    );
+                }
+            }
+        }
+        Commands::Rollback { id } => {
+            let store = SnapshotStore::new(&root);
+            let rec = store.rollback(id.as_deref())?;
+            println!("Rolled back {} to snapshot {}.", rec.target_path.display(), &rec.id[..8]);
+        }
+        Commands::Run {
+            prompt,
+            mode,
+            category,
+            model,
+        } => {
+            let (models, _) = discover_models(&root, &cfg, false).await?;
+            let mut router = ModelRouter::new(cfg.clone(), models)?;
+            let mut session = AgentSession::new(
+                &root,
+                mode,
+                parse_category(&category),
+                model,
+                cfg.max_agent_steps,
+            );
+            session.run_turn(&mut router, &prompt).await?;
+        }
+        Commands::Chat {
+            mode,
+            category,
+            model,
+        } => {
+            let (models, _) = discover_models(&root, &cfg, false).await?;
+            let mut router = ModelRouter::new(cfg.clone(), models)?;
+            let mut session = AgentSession::new(
+                &root,
+                mode,
+                parse_category(&category),
+                model,
+                cfg.max_agent_steps,
+            );
+            println!(
+                "master-agent Phase 1 | root={} | mode={:?} | strict_free=ON",
+                root.display(),
+                mode
+            );
+            println!("Commands: /mode plan|ask|auto | /snapshots | /rollback | /exit\n");
+
+            loop {
+                print!("you> ");
+                io::stdout().flush()?;
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line)? == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match trimmed {
+                    "/exit" | "/quit" => break,
+                    "/mode plan" => {
+                        session.set_mode(AgentMode::Plan);
+                        println!("Switched to PLAN mode (read-only).");
+                    }
+                    "/mode ask" => {
+                        session.set_mode(AgentMode::Ask);
+                        println!("Switched to ASK mode.");
+                    }
+                    "/mode auto" => {
+                        session.set_mode(AgentMode::Auto);
+                        println!("Switched to AUTO mode (still asks before deletes, git push, installs, network, outside-root).");
+                    }
+                    "/snapshots" => {
+                        let list = SnapshotStore::new(&root).list()?;
+                        for s in list.iter().take(10) {
+                            println!("  {}  {}", &s.id[..8], s.target_path.display());
+                        }
+                    }
+                    "/rollback" => match SnapshotStore::new(&root).rollback(None) {
+                        Ok(r) => println!("Rolled back {} ({})", r.target_path.display(), &r.id[..8]),
+                        Err(e) => eprintln!("Rollback error: {}", e),
+                    },
+                    _ => {
+                        if let Err(e) = session.run_turn(&mut router, trimmed).await {
+                            eprintln!("Error: {}", e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
