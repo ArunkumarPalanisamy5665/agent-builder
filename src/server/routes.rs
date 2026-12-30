@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::agent::context::{compact_history, compact_history_at_threshold, trim_tool_output};
 use crate::agent::prompt::system_prompt;
-use crate::config::{state_dir, AppConfig};
+use crate::config::{ensure_state_dir, state_dir, AppConfig};
 use crate::index::SymbolIndex;
 use crate::providers::discovery::discover_models;
 use crate::providers::router::ModelRouter;
@@ -117,10 +117,8 @@ impl AppState {
             let drain = hist.len() - 200;
             hist.drain(..drain);
         }
+        let _ = ensure_state_dir(&self.project_root);
         let path = self.history_file();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(s) = serde_json::to_string_pretty(&*hist) {
             let _ = std::fs::write(path, s);
         }

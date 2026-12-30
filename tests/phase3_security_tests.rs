@@ -225,3 +225,30 @@ fn cooldowns_persist_across_router_restarts() {
     let active = router2.active_cooldowns();
     assert!(active.contains_key("openrouter:demo:free"));
 }
+
+#[test]
+fn state_dir_writes_gitignore_so_target_repo_stays_clean() {
+    use master_agent::config::ensure_state_dir;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let init = Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap();
+    assert!(init.success());
+
+    let sdir = ensure_state_dir(root).unwrap();
+    assert_eq!(std::fs::read_to_string(sdir.join(".gitignore")).unwrap(), "*\n");
+    std::fs::write(sdir.join("symbols.db"), b"dummy").unwrap();
+    std::fs::write(sdir.join("chat_history.json"), b"[]").unwrap();
+
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "Expected .master-agent/ to be ignored by git, got: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}

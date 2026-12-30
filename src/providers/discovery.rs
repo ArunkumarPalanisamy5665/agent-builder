@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::config::{state_dir, AppConfig, ProviderConfig, VerificationMode};
+use crate::config::{ensure_state_dir, state_dir, AppConfig, ProviderConfig, VerificationMode};
 use crate::providers::types::{DiscoveredModel, FreeStatus};
 use crate::secrets::get_api_key;
 
@@ -308,6 +308,7 @@ pub async fn discover_models(
     }
 
     if !all_models.is_empty() {
+        let _ = ensure_state_dir(project_root);
         let path = cache_path(project_root);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

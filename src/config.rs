@@ -137,3 +137,16 @@ pub fn default_config_path() -> Result<PathBuf> {
 pub fn state_dir(project_root: &Path) -> PathBuf {
     project_root.join(".master-agent")
 }
+
+/// Creates `.master-agent/` and writes a `.gitignore` containing `*` inside it
+/// so state files (SQLite index, snapshots, cache, chat history, cooldowns)
+/// are never accidentally committed in any target project.
+pub fn ensure_state_dir(project_root: &Path) -> Result<PathBuf> {
+    let dir = state_dir(project_root);
+    fs::create_dir_all(&dir)?;
+    let gitignore = dir.join(".gitignore");
+    if !gitignore.exists() {
+        fs::write(&gitignore, "*\n")?;
+    }
+    Ok(dir)
+}

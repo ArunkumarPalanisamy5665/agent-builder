@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::config::state_dir;
+use crate::config::{ensure_state_dir, state_dir};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotRecord {
@@ -32,6 +32,7 @@ impl SnapshotStore {
     }
 
     pub fn capture(&self, target_path: &Path, reason: &str) -> Result<SnapshotRecord> {
+        let _ = ensure_state_dir(&self.root)?;
         fs::create_dir_all(&self.dir)?;
         let id = Uuid::new_v4().to_string();
         let existed_before = target_path.exists();

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-use crate::config::state_dir;
+use crate::config::ensure_state_dir;
 use crate::index::parser::{extract_symbols, SupportedLang};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,8 +55,7 @@ impl SymbolIndex {
         let canon_root = project_root
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf());
-        let sdir = state_dir(&canon_root);
-        fs::create_dir_all(&sdir)?;
+        let sdir = ensure_state_dir(&canon_root)?;
         let db_path = sdir.join("symbols.db");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open symbol index DB at {}", db_path.display()))?;
