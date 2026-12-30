@@ -43,7 +43,7 @@ interface StatusPayload {
   snapshots_count: number;
   index_stats?: { total_files: number; total_symbols: number } | null;
   providers: { id: string; enabled: boolean; configured: boolean; verification_mode: string }[];
-  models: { provider_id: string; model_id: string; free_status: string }[];
+  models: { provider_id: string; model_id: string; free_status: string; cooldown_until?: string | null }[];
 }
 
 function renderDiffLines(diff: string) {
@@ -78,6 +78,7 @@ export default function App() {
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<Mode>('ask');
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const endRef = useRef<HTMLDivElement>(null);
 
   const authHeaders = useMemo(
@@ -107,6 +108,15 @@ export default function App() {
       if (sRes.ok) {
         const sData = await sRes.json();
         setSnapshots(sData.snapshots || []);
+      }
+      const hRes = await fetch('/api/history', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (hRes.ok) {
+        const hData = await hRes.json();
+        if (Array.isArray(hData.history) && hData.history.length > 0) {
+          setItems((prev) => (prev.length === 0 ? hData.history : prev));
+        }
       }
     } catch {
       setAuthError('Cannot reach master-agent backend on 127.0.0.1.');
@@ -187,7 +197,10 @@ export default function App() {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ prompt: p }),
+      body: JSON.stringify({
+        prompt: p,
+        model: selectedModel || undefined,
+      }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Request failed' }));
@@ -198,6 +211,11 @@ export default function App() {
   const stopTurn = async () => {
     await fetch('/api/stop', { method: 'POST', headers: authHeaders });
     setApproval(null);
+  };
+
+  const clearHistory = async () => {
+    await fetch('/api/clear', { method: 'POST', headers: authHeaders });
+    setItems([]);
   };
 
   const switchMode = async (m: Mode) => {
@@ -265,12 +283,37 @@ export default function App() {
           {status.mock_mode && <span className="badge mock">MOCK · 0 QUOTA</span>}
           <span className={`badge ${connected ? 'ok' : 'err'}`}>{connected ? 'WS LIVE' : 'DISCONNECTED'}</span>
         </div>
-        <div className="mode-group">
-          {(['plan', 'ask', 'auto'] as Mode[]).map((m) => (
-            <button key={m} className={`mode-btn ${mode === m ? 'active' : ''}`} onClick={() => switchMode(m)}>
-              {m}
-            </button>
-          ))}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <select
+            value={selectedModel}
+            onChange={(e) => setSelectedModel(e.target.value)}
+            style={{
+              background: 'var(--bg)',
+              color: 'var(--text)',
+              border: '1px solid var(--border)',
+              borderRadius: 8,
+              padding: '5px 8px',
+              fontSize: 12,
+              maxWidth: 220,
+            }}
+          >
+            <option value="">Auto (router)</option>
+            {status.models.map((m) => (
+              <option key={`${m.provider_id}:${m.model_id}`} value={m.model_id}>
+                {m.provider_id}:{m.model_id}{m.cooldown_until ? ' (cooldown)' : ''}
+              </option>
+            ))}
+          </select>
+          <button className="secondary" style={{ padding: '5px 10px', fontSize: 12 }} onClick={clearHistory} disabled={running}>
+            Clear
+          </button>
+          <div className="mode-group">
+            {(['plan', 'ask', 'auto'] as Mode[]).map((m) => (
+              <button key={m} className={`mode-btn ${mode === m ? 'active' : ''}`} onClick={() => switchMode(m)}>
+                {m}
+              </button>
+            ))}
+          </div>
         </div>
       </header>
 

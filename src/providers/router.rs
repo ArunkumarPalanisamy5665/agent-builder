@@ -1,7 +1,10 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -31,6 +34,8 @@ pub struct ModelRouter {
     client: reqwest::Client,
     models: Vec<DiscoveredModel>,
     cooldowns: HashMap<String, Instant>,
+    persisted_cooldowns: HashMap<String, DateTime<Utc>>,
+    cooldown_file: Option<PathBuf>,
 }
 
 impl ModelRouter {
@@ -43,7 +48,66 @@ impl ModelRouter {
             client,
             models,
             cooldowns: HashMap::new(),
+            persisted_cooldowns: HashMap::new(),
+            cooldown_file: None,
         })
+    }
+
+    pub fn with_cooldown_file(mut self, path: PathBuf) -> Self {
+        self.cooldown_file = Some(path.clone());
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, DateTime<Utc>>>(&raw) {
+                let now = Utc::now();
+                for (k, until) in map {
+                    if until > now {
+                        let secs = (until - now).num_seconds().max(0) as u64;
+                        self.persisted_cooldowns.insert(k.clone(), until);
+                        self.cooldowns.insert(k, Instant::now() + Duration::from_secs(secs));
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    pub fn record_cooldown(&mut self, key: String, dur: Duration) {
+        self.cooldowns.insert(key.clone(), Instant::now() + dur);
+        let until = Utc::now() + chrono::Duration::seconds(dur.as_secs() as i64);
+        self.persisted_cooldowns.insert(key, until);
+        self.save_cooldowns();
+    }
+
+    pub fn active_cooldowns(&self) -> HashMap<String, DateTime<Utc>> {
+        let now = Utc::now();
+        self.persisted_cooldowns
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
+    fn save_cooldowns(&self) {
+        let Some(ref path) = self.cooldown_file else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let active = self.active_cooldowns();
+        if let Ok(json_str) = serde_json::to_string_pretty(&active) {
+            let _ = fs::write(path, json_str);
+        }
+    }
+
+    pub fn load_active_cooldowns(path: &Path) -> HashMap<String, DateTime<Utc>> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return HashMap::new();
+        };
+        let Ok(map) = serde_json::from_str::<HashMap<String, DateTime<Utc>>>(&raw) else {
+            return HashMap::new();
+        };
+        let now = Utc::now();
+        map.into_iter().filter(|(_, until)| *until > now).collect()
     }
 
     pub fn candidates_for(&self, category: RouteCategory) -> Vec<DiscoveredModel> {
@@ -168,7 +232,7 @@ impl ModelRouter {
                         if status_opt == Some(429) {
                             if is_daily_quota_error(&msg) {
                                 let cd = Duration::from_secs(self.cfg.quota_exhausted_cooldown_seconds);
-                                self.cooldowns.insert(key, Instant::now() + cd);
+                                self.record_cooldown(key, cd);
                                 eprintln!(
                                     "[router] daily quota exhausted on {}:{} — skipping 429 retries",
                                     provider.id, model.model_id
@@ -191,13 +255,13 @@ impl ModelRouter {
                                 continue;
                             }
                             let cd = Duration::from_secs(self.cfg.quota_exhausted_cooldown_seconds.min(600));
-                            self.cooldowns.insert(key, Instant::now() + cd);
+                            self.record_cooldown(key, cd);
                             errors.push(format!("{}:{} -> 429 rate-limited ({})", provider.id, model.model_id, msg));
                             break;
                         }
                         if attempt + 1 >= attempts {
                             let cd = Duration::from_secs(self.cfg.default_cooldown_seconds);
-                            self.cooldowns.insert(key, Instant::now() + cd);
+                            self.record_cooldown(key, cd);
                             errors.push(format!("{}:{} -> {}", provider.id, model.model_id, msg));
                         }
                         attempt += 1;

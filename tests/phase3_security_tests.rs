@@ -32,6 +32,7 @@ async fn spawn_test_server(token: &str) -> (u16, Arc<AppState>) {
         pending_approvals: Mutex::new(HashMap::new()),
         symbol_index: None,
         events,
+        history: Mutex::new(Vec::new()),
     });
     let app = build_app(Arc::clone(&state), None);
     tokio::spawn(async move {
@@ -167,4 +168,60 @@ async fn accepts_valid_localhost_requests_and_mode_approval_flow() {
         .unwrap();
     assert_eq!(ap.status(), StatusCode::OK);
     assert!(!approval_task.await.unwrap());
+}
+
+#[tokio::test]
+async fn history_persistence_and_clear_are_auth_protected() {
+    let token = "secret-hist-token";
+    let (port, state) = spawn_test_server(token).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    // Unauthenticated history request -> 401
+    let unauth = client.get(format!("{}/api/history", base)).send().await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    state
+        .append_history(json!({ "id": "1", "kind": "user", "text": "hello persisted" }))
+        .await;
+    let reloaded = AppState::load_history_from_disk(&state.project_root);
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0]["text"], "hello persisted");
+
+    let hist = client
+        .get(format!("{}/api/history", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hist.status(), StatusCode::OK);
+    let body: serde_json::Value = hist.json().await.unwrap();
+    assert_eq!(body["history"].as_array().unwrap().len(), 1);
+
+    let cleared = client
+        .post(format!("{}/api/clear", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert!(AppState::load_history_from_disk(&state.project_root).is_empty());
+}
+
+#[test]
+fn cooldowns_persist_across_router_restarts() {
+    use master_agent::providers::router::ModelRouter;
+    let dir = tempdir().unwrap();
+    let cd_path = dir.path().join("cooldowns.json");
+    let cfg = AppConfig::load(Some(std::path::Path::new("config/providers.json"))).unwrap();
+
+    let mut router1 = ModelRouter::new(cfg.clone(), vec![]).unwrap().with_cooldown_file(cd_path.clone());
+    router1.record_cooldown("openrouter:demo:free".into(), std::time::Duration::from_secs(300));
+    assert!(cd_path.exists());
+
+    let router2 = ModelRouter::new(cfg, vec![]).unwrap().with_cooldown_file(cd_path);
+    let active = router2.active_cooldowns();
+    assert!(active.contains_key("openrouter:demo:free"));
 }

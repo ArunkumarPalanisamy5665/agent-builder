@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::agent::context::{compact_history, compact_history_at_threshold, trim_tool_output};
 use crate::agent::prompt::system_prompt;
-use crate::config::AppConfig;
+use crate::config::{state_dir, AppConfig};
 use crate::index::SymbolIndex;
 use crate::providers::discovery::discover_models;
 use crate::providers::router::ModelRouter;
@@ -94,9 +94,47 @@ pub struct AppState {
     pub pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     pub symbol_index: Option<Arc<std::sync::Mutex<SymbolIndex>>>,
     pub events: broadcast::Sender<ServerEvent>,
+    pub history: Mutex<Vec<Value>>,
 }
 
 impl AppState {
+    pub fn history_file(&self) -> PathBuf {
+        state_dir(&self.project_root).join("chat_history.json")
+    }
+
+    pub fn load_history_from_disk(project_root: &Path) -> Vec<Value> {
+        let path = state_dir(project_root).join("chat_history.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub async fn append_history(&self, item: Value) {
+        let mut hist = self.history.lock().await;
+        hist.push(item);
+        if hist.len() > 200 {
+            let drain = hist.len() - 200;
+            hist.drain(..drain);
+        }
+        let path = self.history_file();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(&*hist) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+
+    pub async fn clear_history(&self) {
+        let mut hist = self.history.lock().await;
+        hist.clear();
+        let path = self.history_file();
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     pub async fn request_approval(
         &self,
         reason: String,
@@ -218,11 +256,14 @@ async fn api_status(
         })
         .collect();
 
+    let cooldowns = ModelRouter::load_active_cooldowns(&state_dir(&state.project_root).join("cooldowns.json"));
+
     let models = if state.mock_mode {
         vec![json!({
             "provider_id": "mock",
             "model_id": "local-demo",
-            "free_status": "local_free"
+            "free_status": "local_free",
+            "cooldown_until": null
         })]
     } else {
         discover_models(&state.project_root, &state.cfg, false)
@@ -230,11 +271,14 @@ async fn api_status(
             .map(|(m, _)| {
                 m.into_iter()
                     .map(|item| {
+                        let key = format!("{}:{}", item.provider_id, item.model_id);
+                        let cd = cooldowns.get(&key).map(|t| t.to_rfc3339());
                         json!({
                             "provider_id": item.provider_id,
                             "model_id": item.model_id,
                             "context_length": item.context_length,
-                            "free_status": item.free_status
+                            "free_status": item.free_status,
+                            "cooldown_until": cd
                         })
                     })
                     .collect()
@@ -313,6 +357,13 @@ async fn api_chat(
     let mode = *state.mode.lock().await;
     let state_clone = Arc::clone(&state);
     let prompt = body.prompt;
+    state
+        .append_history(json!({
+            "id": Uuid::new_v4().to_string(),
+            "kind": "user",
+            "text": prompt.clone()
+        }))
+        .await;
     let model = body.model;
     let category = match body.category.as_deref().map(|s| s.to_uppercase()) {
         Some(ref s) if s == "FAST" => RouteCategory::Fast,
@@ -442,9 +493,52 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws(state, socket))
 }
 
+async fn api_history(State(state): State<Arc<AppState>>) -> Response {
+    let hist = state.history.lock().await;
+    Json(json!({ "history": *hist })).into_response()
+}
+
+async fn api_clear_history(State(state): State<Arc<AppState>>) -> Response {
+    state.clear_history().await;
+    Json(json!({ "ok": true })).into_response()
+}
+
 async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
     let mut rx = state.events.subscribe();
     while let Ok(evt) = rx.recv().await {
+        match &evt {
+            ServerEvent::AssistantDone { content } => {
+                if !content.is_empty() {
+                    state
+                        .append_history(json!({
+                            "id": Uuid::new_v4().to_string(),
+                            "kind": "assistant",
+                            "text": content
+                        }))
+                        .await;
+                }
+            }
+            ServerEvent::Diff { path, diff } => {
+                state
+                    .append_history(json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "kind": "diff",
+                        "title": path,
+                        "text": diff
+                    }))
+                    .await;
+            }
+            ServerEvent::Error { message } => {
+                state
+                    .append_history(json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "kind": "error",
+                        "text": message
+                    }))
+                    .await;
+            }
+            _ => {}
+        }
         if let Ok(payload) = serde_json::to_string(&evt) {
             if socket.send(Message::Text(payload.into())).await.is_err() {
                 break;
@@ -478,7 +572,7 @@ async fn run_live_turn(
         }
     };
     let mut router = match ModelRouter::new(state.cfg.clone(), models) {
-        Ok(r) => r,
+        Ok(r) => r.with_cooldown_file(state_dir(&state.project_root).join("cooldowns.json")),
         Err(e) => {
             let _ = state.events.send(ServerEvent::Error {
                 message: e.to_string(),
@@ -803,6 +897,8 @@ pub fn build_app(state: Arc<AppState>, dashboard_dist: Option<&Path>) -> Router 
         .route("/api/approve", post(api_approve))
         .route("/api/snapshots", get(api_snapshots))
         .route("/api/rollback", post(api_rollback))
+        .route("/api/history", get(api_history))
+        .route("/api/clear", post(api_clear_history))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -833,6 +929,7 @@ pub async fn serve(
 ) -> Result<()> {
     let auth_token = token.unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     let (events, _) = broadcast::channel(256);
+    let initial_history = AppState::load_history_from_disk(&project_root);
     let state = Arc::new(AppState {
         project_root,
         cfg,
@@ -845,6 +942,7 @@ pub async fn serve(
         pending_approvals: Mutex::new(HashMap::new()),
         symbol_index,
         events,
+        history: Mutex::new(initial_history),
     });
 
     let app = build_app(state, dashboard_dist.as_deref());

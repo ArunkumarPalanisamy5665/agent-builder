@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use master_agent::agent::agent_loop::{AgentConfig, AgentSession};
 use master_agent::cli::{AuthCommands, Cli, Commands};
-use master_agent::config::AppConfig;
+use master_agent::config::{state_dir, AppConfig};
 use master_agent::index::{start_watcher, SymbolIndex};
 use master_agent::providers::discovery::discover_models;
 use master_agent::providers::router::ModelRouter;
@@ -191,7 +191,8 @@ async fn main() -> Result<()> {
                 open_and_sync_index(&root).ok()
             };
             let (models, _) = discover_models(&root, &cfg, false).await?;
-            let mut router = ModelRouter::new(cfg.clone(), models)?;
+            let mut router = ModelRouter::new(cfg.clone(), models)?
+                .with_cooldown_file(state_dir(&root).join("cooldowns.json"));
             let agent_cfg = AgentConfig {
                 mode,
                 category: parse_category(&category),
@@ -224,7 +225,8 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .and_then(|arc| start_watcher(&root, Arc::clone(arc)).ok());
             let (models, _) = discover_models(&root, &cfg, false).await?;
-            let mut router = ModelRouter::new(cfg.clone(), models)?;
+            let mut router = ModelRouter::new(cfg.clone(), models)?
+                .with_cooldown_file(state_dir(&root).join("cooldowns.json"));
             let agent_cfg = AgentConfig {
                 mode,
                 category: parse_category(&category),
