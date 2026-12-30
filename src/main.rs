@@ -169,18 +169,54 @@ async fn main() -> Result<()> {
                         matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
                     })
                 });
-            let exec: master_agent::orchestrator::runner::SubAgentFn =
+            let exec: master_agent::orchestrator::runner::SubAgentFn = if mock {
                 std::sync::Arc::new(|task, wt_path, mode| {
                     Box::pin(async move {
                         Ok(format!(
-                            "Subtask `{}` ({}) executed in {} (mode={:?})",
+                            "Mock subtask `{}` ({}) executed in {} (mode={:?})",
                             task.id,
                             task.title,
                             wt_path.display(),
                             mode
                         ))
                     })
-                });
+                })
+            } else {
+                let cfg_c = cfg.clone();
+                let root_c = root.clone();
+                let model_c = model.clone();
+                std::sync::Arc::new(move |task, wt_path, sub_mode| {
+                    let cfg_inner = cfg_c.clone();
+                    let root_inner = root_c.clone();
+                    let model_inner = model_c.clone();
+                    Box::pin(async move {
+                        let (models, _) = discover_models(&root_inner, &cfg_inner, false).await?;
+                        let mut router = ModelRouter::new(cfg_inner.clone(), models)?
+                            .with_cooldown_file(state_dir(&root_inner).join("cooldowns.json"));
+                        let agent_cfg = AgentConfig {
+                            mode: sub_mode,
+                            category: RouteCategory::Code,
+                            override_model: model_inner,
+                            max_steps: cfg_inner.max_agent_steps,
+                            max_task_tokens: cfg_inner.max_task_tokens,
+                            compaction_threshold_tokens: cfg_inner.compaction_threshold_tokens,
+                            max_tool_output_chars: cfg_inner.max_tool_output_chars,
+                            compaction_trigger_ratio: cfg_inner.compaction_trigger_ratio,
+                            keep_recent_messages: cfg_inner.keep_recent_messages,
+                        };
+                        let mut session = AgentSession::new(&wt_path, agent_cfg, None);
+                        let sub_prompt = format!(
+                            "Subtask `{}`: {}\nTarget files: {}\nInstructions:\n{}\nMake only the changes required for this subtask inside the worktree.",
+                            task.id,
+                            task.title,
+                            task.target_files.join(", "),
+                            task.instructions
+                        );
+                        session.run_turn(&mut router, &sub_prompt).await?;
+                        Ok(format!("Subtask `{}` completed in {}", task.id, wt_path.display()))
+                    })
+                })
+            };
             let res =
                 master_agent::orchestrator::run_orchestrated(&root, &plan, &ocfg, exec, approve)
                     .await?;
