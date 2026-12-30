@@ -42,6 +42,12 @@ interface SnapshotItem {
   existed_before: boolean;
 }
 
+interface ProjectOption {
+  name: string;
+  path: string;
+  active: boolean;
+}
+
 interface StatusPayload {
   project_root: string;
   mode: Mode;
@@ -87,6 +93,7 @@ export default function App() {
   const [mode, setMode] = useState<Mode>('ask');
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [subtasks, setSubtasks] = useState<SubTaskItem[]>([]);
+  const [projects, setProjects] = useState<ProjectOption[]>([]);
   const endRef = useRef<HTMLDivElement>(null);
 
   const authHeaders = useMemo(
@@ -125,6 +132,13 @@ export default function App() {
         if (Array.isArray(hData.history) && hData.history.length > 0) {
           setItems((prev) => (prev.length === 0 ? hData.history : prev));
         }
+      }
+      const pRes = await fetch('/api/projects', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        setProjects(pData.projects || []);
       }
     } catch {
       setAuthError('Cannot reach master-agent backend on 127.0.0.1.');
@@ -242,6 +256,24 @@ export default function App() {
     setSubtasks([]);
   };
 
+  const selectProject = async (path: string) => {
+    if (!path || running) return;
+    const res = await fetch('/api/project', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ path }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'error', text: data.error || 'Switch failed' }]);
+      return;
+    }
+    setItems([]);
+    setSubtasks([]);
+    setApproval(null);
+    await refreshStatus(token);
+  };
+
   const runPlan = async () => {
     const p = prompt.trim();
     if (!p || running) return;
@@ -325,6 +357,32 @@ export default function App() {
           <span className={`badge ${connected ? 'ok' : 'err'}`}>{connected ? 'WS LIVE' : 'DISCONNECTED'}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <select
+            value={status.project_root}
+            onChange={(e) => selectProject(e.target.value)}
+            disabled={running}
+            title={status.project_root}
+            style={{
+              background: 'var(--bg)',
+              color: 'var(--text)',
+              border: '1px solid var(--border)',
+              borderRadius: 8,
+              padding: '5px 8px',
+              fontSize: 12,
+              maxWidth: 200,
+            }}
+          >
+            {!projects.some((p) => p.path === status.project_root) && (
+              <option value={status.project_root}>
+                {status.project_root.split('/').pop() || status.project_root}
+              </option>
+            )}
+            {projects.map((p) => (
+              <option key={p.path} value={p.path}>
+                📁 {p.name}
+              </option>
+            ))}
+          </select>
           <select
             value={selectedModel}
             onChange={(e) => setSelectedModel(e.target.value)}

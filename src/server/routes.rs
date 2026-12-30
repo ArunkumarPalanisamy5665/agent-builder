@@ -89,7 +89,8 @@ pub enum ServerEvent {
 }
 
 pub struct AppState {
-    pub project_root: PathBuf,
+    pub project_root: std::sync::RwLock<PathBuf>,
+    pub allowed_roots: Vec<PathBuf>,
     pub cfg: AppConfig,
     pub port: u16,
     pub auth_token: String,
@@ -98,14 +99,22 @@ pub struct AppState {
     pub running: AtomicBool,
     pub current_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-    pub symbol_index: Option<Arc<std::sync::Mutex<SymbolIndex>>>,
+    pub symbol_index: std::sync::RwLock<Option<Arc<std::sync::Mutex<SymbolIndex>>>>,
     pub events: broadcast::Sender<ServerEvent>,
     pub history: Mutex<Vec<Value>>,
 }
 
 impl AppState {
+    pub fn current_root(&self) -> PathBuf {
+        self.project_root.read().unwrap().clone()
+    }
+
+    pub fn current_symbol_index(&self) -> Option<Arc<std::sync::Mutex<SymbolIndex>>> {
+        self.symbol_index.read().unwrap().clone()
+    }
+
     pub fn history_file(&self) -> PathBuf {
-        state_dir(&self.project_root).join("chat_history.json")
+        state_dir(&self.current_root()).join("chat_history.json")
     }
 
     pub fn load_history_from_disk(project_root: &Path) -> Vec<Value> {
@@ -123,7 +132,7 @@ impl AppState {
             let drain = hist.len() - 200;
             hist.drain(..drain);
         }
-        let _ = ensure_state_dir(&self.project_root);
+        let _ = ensure_state_dir(&self.current_root());
         let path = self.history_file();
         if let Ok(s) = serde_json::to_string_pretty(&*hist) {
             let _ = std::fs::write(path, s);
@@ -215,6 +224,11 @@ struct OrchestrateRequest {
     model: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SelectProjectRequest {
+    path: String,
+}
+
 fn guard(
     state: &AppState,
     headers: &HeaderMap,
@@ -234,13 +248,14 @@ async fn api_status(
         return resp;
     }
 
+    let root = state.current_root();
     let mode = *state.mode.lock().await;
     let running = state.running.load(Ordering::SeqCst);
-    let snapshots = SnapshotStore::new(&state.project_root)
+    let snapshots = SnapshotStore::new(&root)
         .list()
         .map(|v| v.len())
         .unwrap_or(0);
-    let index_stats = state.symbol_index.as_ref().and_then(|arc| {
+    let index_stats = state.current_symbol_index().and_then(|arc| {
         let idx = arc.lock().ok()?;
         let s = idx.stats().ok()?;
         Some(json!({
@@ -267,7 +282,7 @@ async fn api_status(
         })
         .collect();
 
-    let cooldowns = ModelRouter::load_active_cooldowns(&state_dir(&state.project_root).join("cooldowns.json"));
+    let cooldowns = ModelRouter::load_active_cooldowns(&state_dir(&root).join("cooldowns.json"));
 
     let models = if state.mock_mode {
         vec![json!({
@@ -277,7 +292,7 @@ async fn api_status(
             "cooldown_until": null
         })]
     } else {
-        discover_models(&state.project_root, &state.cfg, false)
+        discover_models(&root, &state.cfg, false)
             .await
             .map(|(m, _)| {
                 m.into_iter()
@@ -298,7 +313,7 @@ async fn api_status(
     };
 
     Json(json!({
-        "project_root": state.project_root,
+        "project_root": root,
         "mode": format!("{:?}", mode).to_lowercase(),
         "running": running,
         "mock_mode": state.mock_mode,
@@ -451,7 +466,7 @@ async fn api_snapshots(
     if let Err(resp) = guard(&state, &headers, q.token.as_deref(), false) {
         return resp;
     }
-    match SnapshotStore::new(&state.project_root).list() {
+    match SnapshotStore::new(&state.current_root()).list() {
         Ok(list) => Json(json!({ "snapshots": list })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -470,7 +485,7 @@ async fn api_rollback(
     if let Err(resp) = guard(&state, &headers, q.token.as_deref(), false) {
         return resp;
     }
-    match SnapshotStore::new(&state.project_root).rollback(body.id.as_deref()) {
+    match SnapshotStore::new(&state.current_root()).rollback(body.id.as_deref()) {
         Ok(rec) => {
             let _ = state.events.send(ServerEvent::Status {
                 mode: format!("{:?}", *state.mode.lock().await).to_lowercase(),
@@ -535,17 +550,15 @@ async fn api_orchestrate(
     let model = body.model;
 
     tokio::spawn(async move {
+        let active_root = state_clone.current_root();
         let decision = if state_clone.mock_mode {
             crate::orchestrator::mock_plan_for_task(&task)
         } else {
-            match discover_models(&state_clone.project_root, &state_clone.cfg, false).await {
+            match discover_models(&active_root, &state_clone.cfg, false).await {
                 Ok((models, _)) => match ModelRouter::new(state_clone.cfg.clone(), models) {
                     Ok(router) => {
                         let mut r = router.with_cooldown_file(
-                            state_clone
-                                .project_root
-                                .join(".master-agent")
-                                .join("cooldowns.json"),
+                            state_dir(&active_root).join("cooldowns.json"),
                         );
                         crate::orchestrator::plan_with_model(
                             &mut r,
@@ -661,7 +674,7 @@ async fn api_orchestrate(
                     };
                     let exec = crate::orchestrator::make_real_subagent_fn(
                         state_clone.cfg.clone(),
-                        state_clone.project_root.clone(),
+                        active_root.clone(),
                         model.clone(),
                         None,
                     );
@@ -684,7 +697,7 @@ async fn api_orchestrate(
                             });
                         });
                     match crate::orchestrator::run_orchestrated_with_events(
-                        &state_clone.project_root,
+                        &active_root,
                         &plan,
                         &ocfg,
                         exec,
@@ -738,6 +751,131 @@ async fn api_history(State(state): State<Arc<AppState>>) -> Response {
 async fn api_clear_history(State(state): State<Arc<AppState>>) -> Response {
     state.clear_history().await;
     Json(json!({ "ok": true })).into_response()
+}
+
+fn is_project_dir(path: &Path) -> bool {
+    ["pubspec.yaml", "package.json", "Cargo.toml", ".git"]
+        .iter()
+        .any(|marker| path.join(marker).exists())
+}
+
+fn discover_projects(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for base in allowed_roots {
+        if !base.exists() {
+            continue;
+        }
+        if is_project_dir(base) {
+            if let Ok(c) = base.canonicalize() {
+                found.push(c);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for e in entries.filter_map(|x| x.ok()) {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if matches!(name.as_str(), ".git" | "target" | "node_modules" | ".dart_tool" | "build" | ".master-agent") {
+                    continue;
+                }
+                if is_project_dir(&p) {
+                    if let Ok(c) = p.canonicalize() {
+                        found.push(c);
+                    }
+                } else if let Ok(sub_entries) = std::fs::read_dir(&p) {
+                    for se in sub_entries.filter_map(|x| x.ok()) {
+                        let sp = se.path();
+                        if sp.is_dir() && is_project_dir(&sp) {
+                            if let Ok(c) = sp.canonicalize() {
+                                found.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+async fn api_list_projects(State(state): State<Arc<AppState>>) -> Response {
+    let current = state.current_root();
+    let projects: Vec<Value> = discover_projects(&state.allowed_roots)
+        .into_iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.display().to_string());
+            json!({
+                "name": name,
+                "path": p,
+                "active": p == current
+            })
+        })
+        .collect();
+    Json(json!({ "current": current, "projects": projects })).into_response()
+}
+
+async fn api_select_project(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SelectProjectRequest>,
+) -> Response {
+    if state.running.load(Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Cannot switch project while a turn is running. Click Stop first." })),
+        )
+            .into_response();
+    }
+    let candidate = match PathBuf::from(body.path.trim()).canonicalize() {
+        Ok(p) if p.is_dir() => p,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Project path does not exist or is not a directory." })),
+            )
+                .into_response();
+        }
+    };
+    let allowed = state.allowed_roots.iter().any(|r| {
+        r.canonicalize()
+            .map(|cr| candidate.starts_with(cr))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Project path is outside allowed project roots." })),
+        )
+            .into_response();
+    }
+
+    *state.project_root.write().unwrap() = candidate.clone();
+    let new_idx = SymbolIndex::open(&candidate).ok().map(|mut idx| {
+        let _ = idx.sync();
+        Arc::new(std::sync::Mutex::new(idx))
+    });
+    *state.symbol_index.write().unwrap() = new_idx;
+    let new_history = AppState::load_history_from_disk(&candidate);
+    *state.history.lock().await = new_history;
+
+    let _ = state.events.send(ServerEvent::Status {
+        mode: format!("{:?}", *state.mode.lock().await).to_lowercase(),
+        running: false,
+        model: if state.mock_mode {
+            "mock/local-demo".into()
+        } else {
+            "router/free".into()
+        },
+        message: Some(format!("Switched project to {}", candidate.display())),
+    });
+
+    Json(json!({ "ok": true, "project_root": candidate })).into_response()
 }
 
 async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
@@ -799,7 +937,8 @@ async fn run_live_turn(
     let mut last_model = String::from("none");
     let mut steps_used = 0usize;
 
-    let models = match discover_models(&state.project_root, &state.cfg, false).await {
+    let root = state.current_root();
+    let models = match discover_models(&root, &state.cfg, false).await {
         Ok((m, _)) => m,
         Err(e) => {
             let _ = state.events.send(ServerEvent::Error {
@@ -809,7 +948,7 @@ async fn run_live_turn(
         }
     };
     let mut router = match ModelRouter::new(state.cfg.clone(), models) {
-        Ok(r) => r.with_cooldown_file(state_dir(&state.project_root).join("cooldowns.json")),
+        Ok(r) => r.with_cooldown_file(state_dir(&root).join("cooldowns.json")),
         Err(e) => {
             let _ = state.events.send(ServerEvent::Error {
                 message: e.to_string(),
@@ -818,9 +957,9 @@ async fn run_live_turn(
         }
     };
 
-    let has_idx = state.symbol_index.is_some();
+    let has_idx = state.current_symbol_index().is_some();
     let mut messages = vec![
-        ChatMessage::system(system_prompt(&state.project_root, mode, has_idx)),
+        ChatMessage::system(system_prompt(&root, mode, has_idx)),
         ChatMessage::user(prompt),
     ];
     let tools = tool_definitions(has_idx);
@@ -968,6 +1107,7 @@ async fn exec_dashboard_tool(
     name: &str,
     raw_args: &str,
 ) -> String {
+    let root = state.current_root();
     let Ok(args) = serde_json::from_str::<Value>(raw_args) else {
         return "error: invalid JSON arguments".into();
     };
@@ -979,7 +1119,7 @@ async fn exec_dashboard_tool(
             let kind = args.get("kind").and_then(|v| v.as_str());
             let lang = args.get("language").and_then(|v| v.as_str());
             let max = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-            let Some(ref arc) = state.symbol_index else {
+            let Some(arc) = state.current_symbol_index() else {
                 return "error: symbol index unavailable".into();
             };
             let Ok(idx) = arc.lock() else {
@@ -1001,12 +1141,12 @@ async fn exec_dashboard_tool(
             };
             let s = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             let e = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-            fs_tools::read_file(&state.project_root, path, s, e)
+            fs_tools::read_file(&root, path, s, e)
                 .unwrap_or_else(|err| format!("error: {}", err))
         }
         "list_dir" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            fs_tools::list_dir(&state.project_root, path)
+            fs_tools::list_dir(&root, path)
                 .unwrap_or_else(|err| format!("error: {}", err))
         }
         "search_text" => {
@@ -1015,7 +1155,7 @@ async fn exec_dashboard_tool(
             };
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let max = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
-            search_tools::search_text(&state.project_root, q, path, max)
+            search_tools::search_text(&root, q, path, max)
                 .unwrap_or_else(|err| format!("error: {}", err))
         }
         "edit_file" => {
@@ -1026,14 +1166,14 @@ async fn exec_dashboard_tool(
             ) else {
                 return "error: missing path/target/replacement".into();
             };
-            let diff_opt = fs_tools::preview_edit_diff(&state.project_root, path, target, replacement).ok();
+            let diff_opt = fs_tools::preview_edit_diff(&root, path, target, replacement).ok();
             if let Some(ref d) = diff_opt {
                 let _ = state.events.send(ServerEvent::Diff {
                     path: path.into(),
                     diff: d.clone(),
                 });
             }
-            match evaluate_file_edit(mode, &state.project_root, path) {
+            match evaluate_file_edit(mode, &root, path) {
                 Decision::Deny { reason } => format!("DENIED: {}", reason),
                 Decision::Ask { reason, category } => {
                     if !state
@@ -1042,12 +1182,12 @@ async fn exec_dashboard_tool(
                     {
                         return "USER_DECLINED: Edit rejected.".into();
                     }
-                    match fs_tools::edit_file(&state.project_root, path, target, replacement) {
+                    match fs_tools::edit_file(&root, path, target, replacement) {
                         Ok((snap, diff)) => format!("OK (snapshot {}):\n{}", &snap[..8], diff),
                         Err(e) => format!("error: {}", e),
                     }
                 }
-                Decision::Allow => match fs_tools::edit_file(&state.project_root, path, target, replacement) {
+                Decision::Allow => match fs_tools::edit_file(&root, path, target, replacement) {
                     Ok((snap, diff)) => format!("OK (snapshot {}):\n{}", &snap[..8], diff),
                     Err(e) => format!("error: {}", e),
                 },
@@ -1060,7 +1200,7 @@ async fn exec_dashboard_tool(
             ) else {
                 return "error: missing path/content".into();
             };
-            match evaluate_file_edit(mode, &state.project_root, path) {
+            match evaluate_file_edit(mode, &root, path) {
                 Decision::Deny { reason } => format!("DENIED: {}", reason),
                 Decision::Ask { reason, category } => {
                     if !state
@@ -1069,12 +1209,12 @@ async fn exec_dashboard_tool(
                     {
                         return "USER_DECLINED: Write rejected.".into();
                     }
-                    match fs_tools::write_file(&state.project_root, path, content) {
+                    match fs_tools::write_file(&root, path, content) {
                         Ok(snap) => format!("OK (wrote {}, snapshot {})", path, &snap[..8]),
                         Err(e) => format!("error: {}", e),
                     }
                 }
-                Decision::Allow => match fs_tools::write_file(&state.project_root, path, content) {
+                Decision::Allow => match fs_tools::write_file(&root, path, content) {
                     Ok(snap) => format!("OK (wrote {}, snapshot {})", path, &snap[..8]),
                     Err(e) => format!("error: {}", e),
                 },
@@ -1085,7 +1225,7 @@ async fn exec_dashboard_tool(
                 return "error: missing command".into();
             };
             let timeout = args.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
-            match evaluate_shell_command(mode, command, &state.project_root, &state.project_root) {
+            match evaluate_shell_command(mode, command, &root, &root) {
                 Decision::Deny { reason } => format!("DENIED: {}", reason),
                 Decision::Ask { reason, category } => {
                     if !state
@@ -1094,11 +1234,11 @@ async fn exec_dashboard_tool(
                     {
                         return "USER_DECLINED: Command rejected.".into();
                     }
-                    shell_tools::run_command(&state.project_root, command, timeout)
+                    shell_tools::run_command(&root, command, timeout)
                         .await
                         .unwrap_or_else(|e| format!("error: {}", e))
                 }
-                Decision::Allow => shell_tools::run_command(&state.project_root, command, timeout)
+                Decision::Allow => shell_tools::run_command(&root, command, timeout)
                     .await
                     .unwrap_or_else(|e| format!("error: {}", e)),
             }
@@ -1136,6 +1276,8 @@ pub fn build_app(state: Arc<AppState>, dashboard_dist: Option<&Path>) -> Router 
         .route("/api/rollback", post(api_rollback))
         .route("/api/history", get(api_history))
         .route("/api/clear", post(api_clear_history))
+        .route("/api/projects", get(api_list_projects))
+        .route("/api/project", post(api_select_project))
         .route("/api/orchestrate", post(api_orchestrate))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
@@ -1167,9 +1309,19 @@ pub async fn serve(
 ) -> Result<()> {
     let auth_token = token.unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     let (events, _) = broadcast::channel(256);
+    let mut allowed_roots = vec![project_root.clone()];
+    if let Some(parent) = project_root.parent() {
+        allowed_roots.push(parent.to_path_buf());
+    }
+    if let Some(studio) = dirs::home_dir().map(|h| h.join("StudioProjects")) {
+        if studio.exists() {
+            allowed_roots.push(studio);
+        }
+    }
     let initial_history = AppState::load_history_from_disk(&project_root);
     let state = Arc::new(AppState {
-        project_root,
+        project_root: std::sync::RwLock::new(project_root),
+        allowed_roots,
         cfg,
         port,
         auth_token: auth_token.clone(),
@@ -1178,7 +1330,7 @@ pub async fn serve(
         running: AtomicBool::new(false),
         current_cancel: Mutex::new(None),
         pending_approvals: Mutex::new(HashMap::new()),
-        symbol_index,
+        symbol_index: std::sync::RwLock::new(symbol_index),
         events,
         history: Mutex::new(initial_history),
     });

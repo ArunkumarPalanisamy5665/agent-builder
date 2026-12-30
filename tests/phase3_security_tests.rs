@@ -21,7 +21,8 @@ async fn spawn_test_server(token: &str) -> (u16, Arc<AppState>) {
     let port = listener.local_addr().unwrap().port();
     let (events, _) = broadcast::channel(64);
     let state = Arc::new(AppState {
-        project_root: root,
+        project_root: std::sync::RwLock::new(root.clone()),
+        allowed_roots: vec![root],
         cfg,
         port,
         auth_token: token.to_string(),
@@ -30,7 +31,7 @@ async fn spawn_test_server(token: &str) -> (u16, Arc<AppState>) {
         running: AtomicBool::new(false),
         current_cancel: Mutex::new(None),
         pending_approvals: Mutex::new(HashMap::new()),
-        symbol_index: None,
+        symbol_index: std::sync::RwLock::new(None),
         events,
         history: Mutex::new(Vec::new()),
     });
@@ -184,7 +185,7 @@ async fn history_persistence_and_clear_are_auth_protected() {
     state
         .append_history(json!({ "id": "1", "kind": "user", "text": "hello persisted" }))
         .await;
-    let reloaded = AppState::load_history_from_disk(&state.project_root);
+    let reloaded = AppState::load_history_from_disk(&state.current_root());
     assert_eq!(reloaded.len(), 1);
     assert_eq!(reloaded[0]["text"], "hello persisted");
 
@@ -207,7 +208,7 @@ async fn history_persistence_and_clear_are_auth_protected() {
         .await
         .unwrap();
     assert_eq!(cleared.status(), StatusCode::OK);
-    assert!(AppState::load_history_from_disk(&state.project_root).is_empty());
+    assert!(AppState::load_history_from_disk(&state.current_root()).is_empty());
 }
 
 #[test]
@@ -251,4 +252,50 @@ fn state_dir_writes_gitignore_so_target_repo_stays_clean() {
         "Expected .master-agent/ to be ignored by git, got: {}",
         String::from_utf8_lossy(&status.stdout)
     );
+}
+
+#[tokio::test]
+async fn project_selector_lists_switches_and_rejects_outside_roots() {
+    let token = "secret-proj-token";
+    let (port, state) = spawn_test_server(token).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    // Reject path outside allowed roots -> 403
+    let bad = client
+        .post(format!("{}/api/project", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .json(&json!({ "path": "/etc" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+
+    // Create a valid sub-project inside allowed root and switch to it.
+    let sub = state.current_root().join("flutter_demo");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("pubspec.yaml"), "name: demo\n").unwrap();
+
+    let list = client
+        .get(format!("{}/api/projects", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let body: serde_json::Value = list.json().await.unwrap();
+    assert!(body["projects"].as_array().unwrap().iter().any(|p| p["name"] == "flutter_demo"));
+
+    let sw = client
+        .post(format!("{}/api/project", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .json(&json!({ "path": sub.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw.status(), StatusCode::OK);
+    assert_eq!(state.current_root(), sub.canonicalize().unwrap());
 }

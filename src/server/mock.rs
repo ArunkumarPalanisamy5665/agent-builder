@@ -45,7 +45,8 @@ pub async fn run_mock_turn(
         name: "list_dir".into(),
         summary: ".".into(),
     });
-    let dir_out = crate::tools::fs::list_dir(&state.project_root, ".").unwrap_or_else(|e| e.to_string());
+    let root = state.current_root();
+    let dir_out = crate::tools::fs::list_dir(&root, ".").unwrap_or_else(|e| e.to_string());
     let _ = state.events.send(ServerEvent::ToolEnd {
         name: "list_dir".into(),
         output: dir_out,
@@ -95,8 +96,8 @@ pub async fn run_mock_turn(
 
         if !matches!(mode, AgentMode::Plan) {
             if approved {
-                let target = state.project_root.join("DEMO_NOTE.md");
-                if write_demo_file(&state.project_root, &target).is_ok() {
+                let target = root.join("DEMO_NOTE.md");
+                if write_demo_file(&root, &target).is_ok() {
                     final_msg = "Approved & wrote `DEMO_NOTE.md` (with pre-edit snapshot — click Rollback to undo).".into();
                 } else {
                     final_msg = "Failed to write `DEMO_NOTE.md`.".into();
