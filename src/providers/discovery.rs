@@ -307,15 +307,17 @@ pub async fn discover_models(
         });
     }
 
-    let path = cache_path(project_root);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if !all_models.is_empty() {
+        let path = cache_path(project_root);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let cache = DiscoveryCache {
+            fetched_at: Utc::now(),
+            models: all_models.clone(),
+        };
+        let _ = fs::write(&path, serde_json::to_string_pretty(&cache)?);
     }
-    let cache = DiscoveryCache {
-        fetched_at: Utc::now(),
-        models: all_models.clone(),
-    };
-    let _ = fs::write(&path, serde_json::to_string_pretty(&cache)?);
 
     Ok((all_models, reports))
 }
