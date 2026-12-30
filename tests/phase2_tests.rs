@@ -201,3 +201,14 @@ fn detects_daily_quota_429_errors() {
     assert!(is_daily_quota_error("free_daily_limit reached"));
     assert!(!is_daily_quota_error("HTTP 429: Rate limit exceeded: requests per minute"));
 }
+
+#[test]
+fn config_blocks_scaledown_toolcall_model() {
+    use master_agent::config::AppConfig;
+    let cfg = AppConfig::load(Some(Path::new("config/providers.json"))).unwrap();
+    let openrouter = cfg.provider("openrouter").unwrap();
+    assert!(openrouter
+        .blocked_model_patterns
+        .iter()
+        .any(|p| p == "scaledown/toolcall"));
+}

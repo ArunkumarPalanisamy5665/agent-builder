@@ -50,7 +50,8 @@
         "guard",
         "image",
         "diffusion",
-        "flux"
+        "flux",
+        "scaledown/toolcall"
       ]
     },
     {

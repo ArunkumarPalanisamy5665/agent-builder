@@ -208,7 +208,11 @@ impl ModelRouter {
         }
 
         let mut errors = Vec::new();
+        let mut exhausted_providers: std::collections::HashSet<String> = std::collections::HashSet::new();
         for model in candidates {
+            if exhausted_providers.contains(&model.provider_id) {
+                continue;
+            }
             let Some(provider) = self.cfg.provider(&model.provider_id).cloned() else {
                 continue;
             };
@@ -233,9 +237,10 @@ impl ModelRouter {
                             if is_daily_quota_error(&msg) {
                                 let cd = Duration::from_secs(self.cfg.quota_exhausted_cooldown_seconds);
                                 self.record_cooldown(key, cd);
+                                exhausted_providers.insert(provider.id.clone());
                                 eprintln!(
-                                    "[router] daily quota exhausted on {}:{} — skipping 429 retries",
-                                    provider.id, model.model_id
+                                    "[router] daily quota exhausted on provider `{}` ({}:{}) — skipping remaining models on this provider",
+                                    provider.id, provider.id, model.model_id
                                 );
                                 errors.push(format!("{}:{} -> 429 daily-quota-exhausted ({})", provider.id, model.model_id, msg));
                                 break;
