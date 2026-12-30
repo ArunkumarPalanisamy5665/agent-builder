@@ -299,3 +299,50 @@ async fn project_selector_lists_switches_and_rejects_outside_roots() {
     assert_eq!(sw.status(), StatusCode::OK);
     assert_eq!(state.current_root(), sub.canonicalize().unwrap());
 }
+
+#[tokio::test]
+async fn ide_endpoints_enforce_auth_and_path_confinement() {
+    let token = "secret-ide-token";
+    let (port, state) = spawn_test_server(token).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    std::fs::write(state.current_root().join("hello.dart"), "class Hello {}\n").unwrap();
+
+    // Unauthenticated /api/tree -> 401
+    let unauth = client.get(format!("{}/api/tree", base)).send().await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Path traversal on /api/file -> 403
+    let escape = client
+        .get(format!("{}/api/file?path=../etc/passwd", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escape.status(), StatusCode::FORBIDDEN);
+
+    // Valid /api/tree & /api/file -> 200
+    let tree = client
+        .get(format!("{}/api/tree", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tree.status(), StatusCode::OK);
+    let tree_json: serde_json::Value = tree.json().await.unwrap();
+    assert!(tree_json["tree"].as_array().unwrap().iter().any(|n| n["name"] == "hello.dart"));
+
+    let file = client
+        .get(format!("{}/api/file?path=hello.dart", base))
+        .header("Origin", &base)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), StatusCode::OK);
+    let fjson: serde_json::Value = file.json().await.unwrap();
+    assert!(fjson["content"].as_str().unwrap().contains("class Hello"));
+}

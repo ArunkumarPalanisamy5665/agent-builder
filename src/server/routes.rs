@@ -229,6 +229,18 @@ struct SelectProjectRequest {
     path: String,
 }
 
+#[derive(Deserialize)]
+struct PathQuery {
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
 fn guard(
     state: &AppState,
     headers: &HeaderMap,
@@ -878,6 +890,175 @@ async fn api_select_project(
     Json(json!({ "ok": true, "project_root": candidate })).into_response()
 }
 
+fn build_tree_entries(dir: &Path, canon_root: &Path, depth: usize) -> Vec<Value> {
+    if depth > 4 {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(bool, String, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | ".dart_tool" | "build" | ".master-agent" | ".gradle"
+            ) {
+                return None;
+            }
+            let p = e.path();
+            let is_dir = p.is_dir();
+            Some((!is_dir, name, p))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+
+    items
+        .into_iter()
+        .take(200)
+        .map(|(is_file, name, p)| {
+            let rel = p
+                .strip_prefix(canon_root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .to_string();
+            if is_file {
+                json!({ "name": name, "path": rel, "kind": "file" })
+            } else {
+                let children = build_tree_entries(&p, canon_root, depth + 1);
+                json!({ "name": name, "path": rel, "kind": "dir", "children": children })
+            }
+        })
+        .collect()
+}
+
+async fn api_tree(State(state): State<Arc<AppState>>) -> Response {
+    let root = state.current_root();
+    let canon = root.canonicalize().unwrap_or(root);
+    let tree = build_tree_entries(&canon, &canon, 0);
+    Json(json!({ "root": canon, "tree": tree })).into_response()
+}
+
+async fn api_read_file_view(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> Response {
+    let root = state.current_root();
+    let path = q.path.trim();
+    if path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing path parameter" })),
+        )
+            .into_response();
+    }
+    let resolved = match crate::security::policy::resolve_confined_path(&root, path) {
+        Ok(p) => p,
+        Err(e) => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "file not found" }))).into_response();
+        }
+    };
+    if meta.len() > 512 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "file too large for viewer (>512 KB)" })),
+        )
+            .into_response();
+    }
+    match std::fs::read_to_string(&resolved) {
+        Ok(content) => Json(json!({ "path": path, "content": content })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("cannot read text file: {}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_search_symbols_and_text(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    let root = state.current_root();
+    let query = q.q.trim();
+    if query.is_empty() {
+        return Json(json!({ "symbols": [], "files": [] })).into_response();
+    }
+    let symbols = state
+        .current_symbol_index()
+        .and_then(|arc| {
+            let idx = arc.lock().ok()?;
+            idx.search(query, None, None, 25).ok()
+        })
+        .unwrap_or_default();
+    let text_hits = search_tools::search_text(&root, &regex::escape(query), ".", 30)
+        .unwrap_or_default();
+    Json(json!({ "query": query, "symbols": symbols, "text": text_hits })).into_response()
+}
+
+async fn api_git_status(State(state): State<Arc<AppState>>) -> Response {
+    let root = state.current_root();
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&root)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let files: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| l.len() >= 4)
+                .map(|l| {
+                    let status = l[..2].trim().to_string();
+                    let path = l[3..].trim().to_string();
+                    json!({ "status": status, "path": path })
+                })
+                .collect();
+            let branch = crate::orchestrator::worktree::current_branch(&root).unwrap_or_default();
+            Json(json!({ "branch": branch, "files": files })).into_response()
+        }
+        _ => Json(json!({ "branch": "", "files": [] })).into_response(),
+    }
+}
+
+async fn api_git_diff(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> Response {
+    let root = state.current_root();
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("diff");
+    let path = q.path.trim();
+    if !path.is_empty() {
+        if crate::security::policy::resolve_confined_path(&root, path).is_err() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "path outside project root" })),
+            )
+                .into_response();
+        }
+        cmd.args(["--", path]);
+    }
+    match cmd.current_dir(&root).output() {
+        Ok(o) => Json(json!({
+            "path": path,
+            "diff": String::from_utf8_lossy(&o.stdout).to_string()
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
     let mut rx = state.events.subscribe();
     while let Ok(evt) = rx.recv().await {
@@ -1278,6 +1459,11 @@ pub fn build_app(state: Arc<AppState>, dashboard_dist: Option<&Path>) -> Router 
         .route("/api/clear", post(api_clear_history))
         .route("/api/projects", get(api_list_projects))
         .route("/api/project", post(api_select_project))
+        .route("/api/tree", get(api_tree))
+        .route("/api/file", get(api_read_file_view))
+        .route("/api/search", get(api_search_symbols_and_text))
+        .route("/api/git/status", get(api_git_status))
+        .route("/api/git/diff", get(api_git_diff))
         .route("/api/orchestrate", post(api_orchestrate))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 type Mode = 'plan' | 'ask' | 'auto';
+type LeftTab = 'files' | 'search' | 'git';
 
 interface ChatItem {
   id: string;
@@ -48,6 +49,22 @@ interface ProjectOption {
   active: boolean;
 }
 
+interface TreeNode {
+  name: string;
+  path: string;
+  kind: 'file' | 'dir';
+  children?: TreeNode[];
+}
+
+interface SymbolHit {
+  file_path: string;
+  name: string;
+  kind: string;
+  language: string;
+  start_line: number;
+  end_line: number;
+}
+
 interface StatusPayload {
   project_root: string;
   mode: Mode;
@@ -73,6 +90,19 @@ function renderDiffLines(diff: string) {
   });
 }
 
+function ToolCard({ title, text }: { title: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="tool-card">
+      <div className="tool-card-hdr" onClick={() => setOpen((o) => !o)}>
+        <span>{open ? '▾' : '▸'} {title}</span>
+        <span style={{ fontSize: 10 }}>{open ? 'hide' : 'expand'}</span>
+      </div>
+      {open && <div className="tool-card-body">{text}</div>}
+    </div>
+  );
+}
+
 export default function App() {
   const initialToken = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
@@ -94,6 +124,17 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [subtasks, setSubtasks] = useState<SubTaskItem[]>([]);
   const [projects, setProjects] = useState<ProjectOption[]>([]);
+
+  // IDE Workspace state (Cursor / Antigravity style)
+  const [leftTab, setLeftTab] = useState<LeftTab>('files');
+  const [tree, setTree] = useState<TreeNode[]>([]);
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [searchQ, setSearchQ] = useState('');
+  const [symbolHits, setSymbolHits] = useState<SymbolHit[]>([]);
+  const [textHits, setTextHits] = useState('');
+  const [gitBranch, setGitBranch] = useState('');
+  const [gitFiles, setGitFiles] = useState<{ status: string; path: string }[]>([]);
+  const [viewer, setViewer] = useState<{ kind: 'file' | 'diff'; path: string; content: string } | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
   const authHeaders = useMemo(
@@ -101,12 +142,28 @@ export default function App() {
     [token]
   );
 
+  const loadWorkspace = async (tok = token) => {
+    if (!tok) return;
+    const hdr = { Authorization: `Bearer ${tok}` };
+    const [tRes, gRes] = await Promise.all([
+      fetch('/api/tree', { headers: hdr }),
+      fetch('/api/git/status', { headers: hdr }),
+    ]);
+    if (tRes.ok) {
+      const tData = await tRes.json();
+      setTree(tData.tree || []);
+    }
+    if (gRes.ok) {
+      const gData = await gRes.json();
+      setGitBranch(gData.branch || '');
+      setGitFiles(gData.files || []);
+    }
+  };
+
   const refreshStatus = async (tok = token) => {
     if (!tok) return;
     try {
-      const res = await fetch('/api/status', {
-        headers: { Authorization: `Bearer ${tok}` },
-      });
+      const res = await fetch('/api/status', { headers: { Authorization: `Bearer ${tok}` } });
       if (!res.ok) {
         setAuthError(`Auth failed (${res.status}). Check your token.`);
         setStatus(null);
@@ -117,29 +174,21 @@ export default function App() {
       setStatus(data);
       setMode(data.mode);
       setRunning(data.running);
-      const sRes = await fetch('/api/snapshots', {
-        headers: { Authorization: `Bearer ${tok}` },
-      });
-      if (sRes.ok) {
-        const sData = await sRes.json();
-        setSnapshots(sData.snapshots || []);
-      }
-      const hRes = await fetch('/api/history', {
-        headers: { Authorization: `Bearer ${tok}` },
-      });
+
+      const [sRes, hRes, pRes] = await Promise.all([
+        fetch('/api/snapshots', { headers: { Authorization: `Bearer ${tok}` } }),
+        fetch('/api/history', { headers: { Authorization: `Bearer ${tok}` } }),
+        fetch('/api/projects', { headers: { Authorization: `Bearer ${tok}` } }),
+      ]);
+      if (sRes.ok) setSnapshots((await sRes.json()).snapshots || []);
       if (hRes.ok) {
         const hData = await hRes.json();
         if (Array.isArray(hData.history) && hData.history.length > 0) {
           setItems((prev) => (prev.length === 0 ? hData.history : prev));
         }
       }
-      const pRes = await fetch('/api/projects', {
-        headers: { Authorization: `Bearer ${tok}` },
-      });
-      if (pRes.ok) {
-        const pData = await pRes.json();
-        setProjects(pData.projects || []);
-      }
+      if (pRes.ok) setProjects((await pRes.json()).projects || []);
+      await loadWorkspace(tok);
     } catch {
       setAuthError('Cannot reach master-agent backend on 127.0.0.1.');
     }
@@ -157,9 +206,7 @@ export default function App() {
       switch (msg.type) {
         case 'status':
           setRunning(Boolean(msg.running));
-          if (msg.mode === 'plan' || msg.mode === 'ask' || msg.mode === 'auto') {
-            setMode(msg.mode);
-          }
+          if (msg.mode === 'plan' || msg.mode === 'ask' || msg.mode === 'auto') setMode(msg.mode);
           if (msg.message) {
             setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'tool', title: 'status', text: msg.message }]);
           }
@@ -176,7 +223,7 @@ export default function App() {
         case 'tool_start':
           setItems((prev) => [
             ...prev,
-            { id: crypto.randomUUID(), kind: 'tool', title: `tool: ${msg.name}`, text: `Running ${msg.name} ${msg.summary}` },
+            { id: crypto.randomUUID(), kind: 'tool', title: `tool: ${msg.name} ${msg.summary}`, text: 'Running...' },
           ]);
           break;
         case 'tool_end':
@@ -187,10 +234,8 @@ export default function App() {
           refreshStatus(token);
           break;
         case 'diff':
-          setItems((prev) => [
-            ...prev,
-            { id: crypto.randomUUID(), kind: 'diff', title: msg.path, text: msg.diff },
-          ]);
+          setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'diff', title: msg.path, text: msg.diff }]);
+          setViewer({ kind: 'diff', path: msg.path, content: msg.diff });
           break;
         case 'approval_required':
           setApproval({ id: msg.id, reason: msg.reason, category: msg.category, diff: msg.diff });
@@ -198,12 +243,7 @@ export default function App() {
         case 'sub_task_update':
           setSubtasks((prev) => {
             const idx = prev.findIndex((s) => s.id === msg.id);
-            const nextItem: SubTaskItem = {
-              id: msg.id,
-              title: msg.title,
-              status: msg.status,
-              detail: msg.detail || '',
-            };
+            const nextItem: SubTaskItem = { id: msg.id, title: msg.title, status: msg.status, detail: msg.detail || '' };
             if (idx === -1) return [...prev, nextItem];
             const copy = [...prev];
             copy[idx] = nextItem;
@@ -225,6 +265,43 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [items, approval]);
 
+  const openFile = async (path: string) => {
+    const res = await fetch(`/api/file?path=${encodeURIComponent(path)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setViewer({ kind: 'file', path: data.path, content: data.content });
+    }
+  };
+
+  const openGitDiff = async (path: string) => {
+    const res = await fetch(`/api/git/diff?path=${encodeURIComponent(path)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setViewer({ kind: 'diff', path: path || 'all changes', content: data.diff || '(no diff)' });
+    }
+  };
+
+  const runSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!searchQ.trim()) return;
+    const res = await fetch(`/api/search?q=${encodeURIComponent(searchQ.trim())}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSymbolHits(data.symbols || []);
+      setTextHits(data.text || '');
+    }
+  };
+
+  const mention = (ref: string) => {
+    setPrompt((prev) => (prev ? `${prev} @${ref} ` : `@${ref} `));
+  };
+
   const sendChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const p = prompt.trim();
@@ -234,14 +311,28 @@ export default function App() {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({
-        prompt: p,
-        model: selectedModel || undefined,
-      }),
+      body: JSON.stringify({ prompt: p, model: selectedModel || undefined }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Request failed' }));
       setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'error', text: err.error || 'Chat failed' }]);
+    }
+  };
+
+  const runPlan = async () => {
+    const p = prompt.trim();
+    if (!p || running) return;
+    setSubtasks([]);
+    setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'user', text: `[plan] ${p}` }]);
+    setPrompt('');
+    const res = await fetch('/api/orchestrate', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ task: p, model: selectedModel || undefined }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Orchestrate failed' }));
+      setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'error', text: err.error || 'Orchestrate failed' }]);
     }
   };
 
@@ -271,24 +362,9 @@ export default function App() {
     setItems([]);
     setSubtasks([]);
     setApproval(null);
+    setViewer(null);
+    setExpandedDirs({});
     await refreshStatus(token);
-  };
-
-  const runPlan = async () => {
-    const p = prompt.trim();
-    if (!p || running) return;
-    setSubtasks([]);
-    setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'user', text: `[plan] ${p}` }]);
-    setPrompt('');
-    const res = await fetch('/api/orchestrate', {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({ task: p, model: selectedModel || undefined }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Orchestrate failed' }));
-      setItems((prev) => [...prev, { id: crypto.randomUUID(), kind: 'error', text: err.error || 'Orchestrate failed' }]);
-    }
   };
 
   const switchMode = async (m: Mode) => {
@@ -324,22 +400,52 @@ export default function App() {
     }
   };
 
+  const renderTree = (nodes: TreeNode[], depth = 0) =>
+    nodes.map((n) => {
+      const isOpen = Boolean(expandedDirs[n.path]);
+      return (
+        <div key={n.path}>
+          <div
+            className={`tree-row ${n.kind === 'dir' ? 'dir' : ''}`}
+            style={{ paddingLeft: 6 + depth * 12 }}
+            onClick={() => {
+              if (n.kind === 'dir') setExpandedDirs((prev) => ({ ...prev, [n.path]: !prev[n.path] }));
+              else openFile(n.path);
+            }}
+          >
+            <span className="tree-label">
+              {n.kind === 'dir' ? (isOpen ? '▾ ' : '▸ ') : '  '}
+              {n.name}
+            </span>
+            {n.kind === 'file' && (
+              <button
+                className="mention-btn"
+                title={`Mention @${n.path} in chat`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  mention(n.path);
+                }}
+              >
+                @
+              </button>
+            )}
+          </div>
+          {n.kind === 'dir' && isOpen && n.children && renderTree(n.children, depth + 1)}
+        </div>
+      );
+    });
+
   if (!token || !status) {
     return (
       <div className="token-gate">
         <div className="card" style={{ maxWidth: 460, width: '100%' }}>
-          <h3>master-agent v1 — Localhost Auth</h3>
+          <h3>master-agent — Localhost Auth</h3>
           <p style={{ fontSize: 13, color: 'var(--muted)' }}>
             Paste the session token printed by <code>master-agent serve</code> (or open the full URL with <code>?token=...</code>).
           </p>
           {authError && <div className="msg error" style={{ marginBottom: 10 }}>{authError}</div>}
           <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              style={{ flex: 1, background: 'var(--bg)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px' }}
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Paste session token..."
-            />
+            <input className="search-input" value={tokenInput} onChange={(e) => setTokenInput(e.target.value)} placeholder="Paste session token..." />
             <button className="primary" onClick={() => setToken(tokenInput.trim())}>Connect</button>
           </div>
         </div>
@@ -352,50 +458,20 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <span>master-agent</span>
-          <span className="badge">v1</span>
+          <span className="badge">IDE</span>
           {status.mock_mode && <span className="badge mock">MOCK · 0 QUOTA</span>}
-          <span className={`badge ${connected ? 'ok' : 'err'}`}>{connected ? 'WS LIVE' : 'DISCONNECTED'}</span>
+          <span className={`badge ${connected ? 'ok' : 'err'}`}>{connected ? 'WS LIVE' : 'OFFLINE'}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <select
-            value={status.project_root}
-            onChange={(e) => selectProject(e.target.value)}
-            disabled={running}
-            title={status.project_root}
-            style={{
-              background: 'var(--bg)',
-              color: 'var(--text)',
-              border: '1px solid var(--border)',
-              borderRadius: 8,
-              padding: '5px 8px',
-              fontSize: 12,
-              maxWidth: 200,
-            }}
-          >
+          <select className="select-compact" value={status.project_root} onChange={(e) => selectProject(e.target.value)} disabled={running} title={status.project_root}>
             {!projects.some((p) => p.path === status.project_root) && (
-              <option value={status.project_root}>
-                {status.project_root.split('/').pop() || status.project_root}
-              </option>
+              <option value={status.project_root}>{status.project_root.split('/').pop() || status.project_root}</option>
             )}
             {projects.map((p) => (
-              <option key={p.path} value={p.path}>
-                📁 {p.name}
-              </option>
+              <option key={p.path} value={p.path}>📁 {p.name}</option>
             ))}
           </select>
-          <select
-            value={selectedModel}
-            onChange={(e) => setSelectedModel(e.target.value)}
-            style={{
-              background: 'var(--bg)',
-              color: 'var(--text)',
-              border: '1px solid var(--border)',
-              borderRadius: 8,
-              padding: '5px 8px',
-              fontSize: 12,
-              maxWidth: 220,
-            }}
-          >
+          <select className="select-compact" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
             <option value="">Auto (router)</option>
             {status.models.map((m) => (
               <option key={`${m.provider_id}:${m.model_id}`} value={m.model_id}>
@@ -403,46 +479,117 @@ export default function App() {
               </option>
             ))}
           </select>
-          <button className="secondary" style={{ padding: '5px 10px', fontSize: 12 }} onClick={clearHistory} disabled={running}>
-            Clear
-          </button>
+          <button className="secondary" style={{ padding: '4px 9px', fontSize: 11.5 }} onClick={clearHistory} disabled={running}>Clear</button>
           <div className="mode-group">
             {(['plan', 'ask', 'auto'] as Mode[]).map((m) => (
-              <button key={m} className={`mode-btn ${mode === m ? 'active' : ''}`} onClick={() => switchMode(m)}>
-                {m}
-              </button>
+              <button key={m} className={`mode-btn ${mode === m ? 'active' : ''}`} onClick={() => switchMode(m)}>{m}</button>
             ))}
           </div>
         </div>
       </header>
 
-      <main className="main">
-        <div className="messages">
-          {items.length === 0 && (
-            <div className="msg tool">
-              Ready on <span className="mono">{status.project_root}</span>.
-              {status.mock_mode ? ' Try: "edit demo note" or "delete demo note" to test diff + approve/deny.' : ''}
+      <aside className="left-pane">
+        <div className="pane-tabs">
+          {(['files', 'search', 'git'] as LeftTab[]).map((t) => (
+            <button key={t} className={`pane-tab ${leftTab === t ? 'active' : ''}`} onClick={() => setLeftTab(t)}>
+              {t === 'files' ? 'Files' : t === 'search' ? 'Search' : `Git (${gitFiles.length})`}
+            </button>
+          ))}
+        </div>
+        <div className="pane-body">
+          {leftTab === 'files' && renderTree(tree)}
+          {leftTab === 'search' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <form onSubmit={runSearch} style={{ display: 'flex', gap: 4 }}>
+                <input className="search-input" value={searchQ} onChange={(e) => setSearchQ(e.target.value)} placeholder="Symbol or text..." />
+                <button className="primary" style={{ padding: '6px 9px', fontSize: 11 }} type="submit">Go</button>
+              </form>
+              {symbolHits.length > 0 && (
+                <div>
+                  <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>SYMBOLS ({symbolHits.length})</div>
+                  {symbolHits.map((s, i) => (
+                    <div key={`${s.file_path}:${s.start_line}:${i}`} className="tree-row" onClick={() => openFile(s.file_path)}>
+                      <span className="tree-label mono">{s.name} · {s.file_path.split('/').pop()}:{s.start_line}</span>
+                      <button className="mention-btn" onClick={(e) => { e.stopPropagation(); mention(`${s.file_path}:${s.start_line}`); }}>@</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {textHits && <pre className="tool-card-body" style={{ maxHeight: 260, borderRadius: 6 }}>{textHits}</pre>}
             </div>
           )}
-          {items.map((item) =>
-            item.kind === 'diff' ? (
-              <div key={item.id} className="diff-box">
-                <div className="diff-hdr" style={{ marginBottom: 4 }}>{item.title}</div>
-                {renderDiffLines(item.text)}
+          {leftTab === 'git' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="kv"><span>Branch</span><span className="mono">{gitBranch || '-'}</span></div>
+              <button className="secondary" style={{ fontSize: 11, padding: '4px 8px' }} onClick={() => openGitDiff('')}>View Full Diff</button>
+              {gitFiles.length === 0 ? (
+                <div style={{ color: 'var(--muted)', padding: '6px 2px' }}>Clean working tree.</div>
+              ) : (
+                gitFiles.map((f) => (
+                  <div key={f.path} className="tree-row" onClick={() => openGitDiff(f.path)}>
+                    <span className="tree-label mono">{f.status} {f.path}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <main className="main">
+        {viewer && (
+          <div className="viewer-pane">
+            <div className="viewer-header">
+              <span className="mono">{viewer.kind === 'diff' ? 'DIFF · ' : ''}{viewer.path}</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button className="secondary" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => mention(viewer.path)}>@ Mention</button>
+                <button className="secondary" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => setViewer(null)}>Close</button>
               </div>
-            ) : (
+            </div>
+            <div className="viewer-body">
+              {viewer.kind === 'diff'
+                ? renderDiffLines(viewer.content)
+                : viewer.content.split('\n').map((line, i) => (
+                    <div key={i} className="code-line">
+                      <span className="line-no">{i + 1}</span>
+                      <span>{line}</span>
+                    </div>
+                  ))}
+            </div>
+          </div>
+        )}
+
+        <div className="messages">
+          {items.length === 0 && (
+            <div className="msg" style={{ color: 'var(--muted)' }}>
+              Workspace ready on <span className="mono">{status.project_root}</span>. Click any file on the left to inspect or hit <strong>@</strong> to mention it in chat.
+            </div>
+          )}
+          {items.map((item) => {
+            if (item.kind === 'diff') {
+              return (
+                <div key={item.id} className="diff-box">
+                  <div className="diff-hdr" style={{ marginBottom: 4 }}>{item.title}</div>
+                  {renderDiffLines(item.text)}
+                </div>
+              );
+            }
+            if (item.kind === 'tool') {
+              return <ToolCard key={item.id} title={item.title || 'tool'} text={item.text} />;
+            }
+            return (
               <div key={item.id} className={`msg ${item.kind}`}>
-                {item.title && <div style={{ fontWeight: 600, marginBottom: 4, color: 'var(--text)' }}>{item.title}</div>}
+                {item.title && <div style={{ fontWeight: 600, marginBottom: 4 }}>{item.title}</div>}
                 {item.text}
               </div>
-            )
-          )}
+            );
+          })}
           <div ref={endRef} />
         </div>
 
         {approval && (
           <div className="approval-card">
-            <div style={{ fontSize: 13, whiteSpace: 'pre-wrap' }}>
+            <div style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>
               <strong>Approval Required ({approval.category}):</strong>{'\n'}{approval.reason}
             </div>
             {approval.diff && <div className="diff-box">{renderDiffLines(approval.diff)}</div>}
@@ -454,12 +601,7 @@ export default function App() {
         )}
 
         <form className="composer" onSubmit={sendChat}>
-          <input
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder={running ? 'Agent is running...' : 'Ask master-agent to inspect or fix code...'}
-            disabled={running}
-          />
+          <input value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={running ? 'Agent is running...' : 'Ask master-agent... (click @ on files/symbols to target exact code)'} disabled={running} />
           {running ? (
             <button type="button" className="danger" onClick={stopTurn}>Stop</button>
           ) : (
@@ -499,7 +641,6 @@ export default function App() {
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>No turns run yet.</div>
           )}
         </div>
-
         <div className="card">
           <h3>Model &amp; Quota Status</h3>
           {status.providers.map((p) => (
@@ -509,23 +650,16 @@ export default function App() {
             </div>
           ))}
           <div className="kv" style={{ marginTop: 6, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
-            <span>Verified Free Models</span>
-            <span className="mono">{status.models.length}</span>
+            <span>Verified Free Models</span><span className="mono">{status.models.length}</span>
           </div>
           {status.index_stats && (
-            <div className="kv">
-              <span>Symbol Index</span>
-              <span className="mono">{status.index_stats.total_symbols} syms</span>
-            </div>
+            <div className="kv"><span>Symbol Index</span><span className="mono">{status.index_stats.total_symbols} syms</span></div>
           )}
         </div>
-
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
             <h3 style={{ margin: 0 }}>Snapshots ({snapshots.length})</h3>
-            <button className="secondary" style={{ padding: '4px 8px', fontSize: 11 }} onClick={() => rollback()} disabled={snapshots.length === 0}>
-              Rollback Latest
-            </button>
+            <button className="secondary" style={{ padding: '3px 7px', fontSize: 10.5 }} onClick={() => rollback()} disabled={snapshots.length === 0}>Rollback</button>
           </div>
           {snapshots.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>No snapshots yet.</div>
@@ -533,7 +667,7 @@ export default function App() {
             snapshots.slice(0, 6).map((s) => (
               <div key={s.id} className="snap-row">
                 <span className="mono" title={s.target_path}>{s.id.slice(0, 8)} · {s.target_path.split('/').pop()}</span>
-                <button className="secondary" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => rollback(s.id)}>Undo</button>
+                <button className="secondary" style={{ padding: '2px 6px', fontSize: 10.5 }} onClick={() => rollback(s.id)}>Undo</button>
               </div>
             ))
           )}
